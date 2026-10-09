@@ -305,14 +305,27 @@ function AggregatesPageContent() {
       })),
     [projects],
   );
+  // Selectable indicator options for the Add-Entry and review/correction
+  // pickers. Deprecated indicators are EXCLUDED here: each deprecated indicator
+  // has a canonical twin with a near-identical name (e.g. "…referred for HIV
+  // Testing." vs "…referred for HIV testing."), and the deprecated one belongs
+  // to a prior fiscal year's project only — so picking it for a current-year
+  // record fails the backend's "indicator not assigned to this organization for
+  // the project" write-scope check. Filtering them out of the SELECTABLE list
+  // (while indicatorById / indicatorNameById stay complete, so existing records
+  // on a deprecated indicator still render their name, and the review modal
+  // still prepends the current record's indicator when it isn't in the options)
+  // removes the duplicate trap everywhere at once without touching any data.
   const indicatorOptions = useMemo(
     () =>
-      indicators.map((indicator) => ({
-        id: indicator.id,
-        name: String(indicator.name || `Indicator ${indicator.id}`),
-        code: indicator.code || undefined,
-        type: indicator.type || undefined,
-      })),
+      indicators
+        .filter((indicator) => !indicator.is_deprecated)
+        .map((indicator) => ({
+          id: indicator.id,
+          name: String(indicator.name || `Indicator ${indicator.id}`),
+          code: indicator.code || undefined,
+          type: indicator.type || undefined,
+        })),
     [indicators],
   );
 
