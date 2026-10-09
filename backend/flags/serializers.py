@@ -30,10 +30,12 @@ class FlagSerializer(serializers.ModelSerializer):
             'content_type', 'object_id', 'organization', 'organization_name',
             'assigned_to', 'assigned_to_name', 'resolution_notes',
             'resolved_at', 'resolved_by', 'resolved_by_name',
-            'comments', 'comments_count',
+            'comments', 'comments_count', 'metadata',
             'created_at', 'updated_at', 'created_by', 'created_by_name'
         ]
-        read_only_fields = ['id', 'created_at', 'updated_at', 'created_by', 'resolved_at', 'resolved_by']
+        # ``metadata`` carries the structured review reason/severity (and the DQ
+        # engine's category/payload) and is set server-side, never by the client.
+        read_only_fields = ['id', 'created_at', 'updated_at', 'created_by', 'resolved_at', 'resolved_by', 'metadata']
     
     def get_comments_count(self, obj):
         return obj.comments.count()

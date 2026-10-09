@@ -171,6 +171,7 @@ def notify_aggregate_status_to_submitter(
     actor: User | None,
     submitter: User | None,
     status_value: str,
+    detail: str | None = None,
 ) -> None:
     if not submitter or not submitter.is_active:
         return
@@ -189,6 +190,11 @@ def notify_aggregate_status_to_submitter(
         f"{context.indicator_label} for {context.organization_name} "
         f"({context.period_start} to {context.period_end}) was {action_text} by {_display_name(actor)}."
     )
+    # When a reviewer flags/rejects a record they give a reason; carry it into the
+    # notification so the submitter sees WHAT to fix without opening the record.
+    extra = (detail or "").strip()
+    if extra:
+        content = f"{content} Reason: {extra}"
     Notification.objects.create(
         user=submitter,
         title=title,

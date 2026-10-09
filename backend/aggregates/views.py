@@ -35,7 +35,7 @@ def _is_truthy(value):
         return value
     return str(value).strip().lower() in {"1", "true", "yes", "on", "y"}
 from indicators.models import Indicator
-from flags.models import Flag
+from flags.models import Flag, FlagComment
 from projects.models import Project
 from projects.assignment_rules import (
     disaggregation_fields_by_indicator,
@@ -239,12 +239,13 @@ class AggregateViewSet(IdempotentMutationMixin, viewsets.ModelViewSet):
             actor=self.request.user,
         )
 
-    def _notify_status_change(self, aggregate: Aggregate, status_value: str) -> None:
+    def _notify_status_change(self, aggregate: Aggregate, status_value: str, *, detail: str | None = None) -> None:
         notify_aggregate_status_to_submitter(
             context=self._notification_context(aggregate),
             actor=self.request.user,
             submitter=aggregate.created_by,
             status_value=status_value,
+            detail=detail,
         )
 
     def _record_aggregate_change(self, aggregate, *, outcome, previous_status, old_value, source):
@@ -311,6 +312,38 @@ class AggregateViewSet(IdempotentMutationMixin, viewsets.ModelViewSet):
         except Exception:  # flag bookkeeping must never break the primary write
             logger.exception(
                 "Correction flag auto-resolve failed for aggregate %s",
+                getattr(aggregate, 'pk', None),
+            )
+
+    def _resolve_flags_on_approval(self, aggregate):
+        """Close any flag still open/in-progress on a record at approval time.
+
+        A reviewer may approve a record whose value was affirmed-correct by the
+        submitter (``affirm_correct``) rather than edited, so the flag was never
+        auto-resolved by ``_resolve_open_correction_flags``. Approving is the
+        reviewer accepting the record, so its flags are resolved here. Unlike the
+        correction path this does NOT skip consistency flags: approval is an
+        explicit human sign-off that supersedes the coherence check. Best-effort.
+        """
+        try:
+            open_flags = Flag.objects.filter(
+                content_type='aggregate',
+                object_id=aggregate.id,
+                status__in=['open', 'in_progress'],
+            )
+            for flag in open_flags:
+                flag.status = 'resolved'
+                flag.resolution_notes = (
+                    flag.resolution_notes or 'Resolved on approval of the record.'
+                )
+                flag.resolved_at = timezone.now()
+                flag.resolved_by = self.request.user
+                flag.save(update_fields=[
+                    'status', 'resolution_notes', 'resolved_at', 'resolved_by', 'updated_at',
+                ])
+        except Exception:  # flag bookkeeping must never break the approval
+            logger.exception(
+                "Flag resolve-on-approval failed for aggregate %s",
                 getattr(aggregate, 'pk', None),
             )
 
@@ -732,7 +765,7 @@ class AggregateViewSet(IdempotentMutationMixin, viewsets.ModelViewSet):
         if should_sync:
             sync_project_indicator_total(project_id, indicator_id)
 
-    def _mark_review_state(self, aggregate, status_value):
+    def _mark_review_state(self, aggregate, status_value, *, detail=None):
         user = self.request.user
         # Officers may review, flag and reject within their org scope; only the
         # final "approved" sign-off is reserved for M&E Managers / admins.
@@ -766,7 +799,12 @@ class AggregateViewSet(IdempotentMutationMixin, viewsets.ModelViewSet):
             aggregate.reviewed_at = timezone.now()
             aggregate.reviewed_by = self.request.user
         aggregate.save(update_fields=['status', 'reviewed_at', 'reviewed_by', 'updated_at'])
-        self._notify_status_change(aggregate, status_value)
+        # Approval is the clean terminal state: close any flag still open on this
+        # record (e.g. one the submitter affirmed as correct rather than editing)
+        # so an approved record never carries a dangling open/in-progress flag.
+        if status_value == 'approved':
+            self._resolve_flags_on_approval(aggregate)
+        self._notify_status_change(aggregate, status_value, detail=detail)
         record_audit_event(
             action={
                 'reviewed': 'review',
@@ -2745,6 +2783,147 @@ class AggregateViewSet(IdempotentMutationMixin, viewsets.ModelViewSet):
             }
         )
 
+    # Shared projection + submitter-notification helper for the bulk review
+    # actions, so bulk_reject / bulk_unflag behave identically to bulk_approve.
+    _BULK_ROW_FIELDS = (
+        'id', 'project_id', 'indicator_id', 'created_by_id', 'organization_id',
+        'organization__name', 'indicator__code', 'indicator__name',
+        'period_start', 'period_end',
+    )
+
+    def _notify_bulk_status(self, rows, found_ids, status_value):
+        for row in rows:
+            if row['id'] not in found_ids:
+                continue
+            submitter_id = row.get('created_by_id')
+            if not submitter_id or submitter_id == self.request.user.id:
+                continue
+            submitter = User.objects.filter(id=submitter_id, is_active=True).first()
+            if not submitter:
+                continue
+            indicator_label = (row.get('indicator__code') or row.get('indicator__name') or '').strip() or f"Indicator {row.get('indicator_id')}"
+            organization_name = (row.get('organization__name') or '').strip() or f"Organization {row.get('organization_id')}"
+            notify_aggregate_status_to_submitter(
+                context=AggregateNotificationContext(
+                    aggregate_id=int(row['id']),
+                    organization_id=int(row['organization_id']),
+                    indicator_label=indicator_label,
+                    organization_name=organization_name,
+                    period_start=row['period_start'].isoformat() if row.get('period_start') else '',
+                    period_end=row['period_end'].isoformat() if row.get('period_end') else '',
+                ),
+                actor=self.request.user,
+                submitter=submitter,
+                status_value=status_value,
+            )
+
+    @action(detail=False, methods=['post'])
+    def bulk_reject(self, request):
+        """Reject multiple queued aggregates at once (Manager/admin)."""
+        if not can_approve_aggregates(request.user):
+            return Response({'error': 'admin or manager access required'}, status=status.HTTP_403_FORBIDDEN)
+        raw_ids = request.data.get('ids', [])
+        if not isinstance(raw_ids, list) or not raw_ids:
+            return Response({'error': 'ids list required'}, status=status.HTTP_400_BAD_REQUEST)
+        aggregate_ids = []
+        for value in raw_ids:
+            try:
+                aggregate_ids.append(int(value))
+            except (TypeError, ValueError):
+                continue
+        if not aggregate_ids:
+            return Response({'error': 'ids list required'}, status=status.HTTP_400_BAD_REQUEST)
+
+        reviewed_at = timezone.now()
+        with transaction.atomic():
+            rows = list(
+                self.get_queryset().filter(
+                    id__in=aggregate_ids,
+                    status__in=['pending', 'reviewed', 'flagged'],
+                ).values(*self._BULK_ROW_FIELDS)
+            )
+            found_ids = {row['id'] for row in rows}
+            rejected_count = 0
+            if found_ids:
+                rejected_count = Aggregate.objects.filter(id__in=found_ids).update(
+                    status='rejected', reviewed_at=reviewed_at,
+                    reviewed_by_id=request.user.id, updated_at=reviewed_at,
+                )
+                # Keep the flattened projection in step (none of these were
+                # approved, so reporting totals are unaffected — no indicator sync).
+                AggregateFact.objects.filter(aggregate_id__in=found_ids).update(status='rejected')
+            skipped = len(set(aggregate_ids) - found_ids)
+
+        for row in rows:
+            if row['id'] not in found_ids:
+                continue
+            record_audit_event(
+                action='reject', request=request, object_type='aggregate',
+                object_id=row['id'], description=f"Aggregate {row['id']} rejected (bulk).",
+                metadata={'organization_id': row.get('organization_id'),
+                          'project_id': row.get('project_id'), 'bulk': True},
+            )
+        self._notify_bulk_status(rows, found_ids, 'rejected')
+        return Response({'rejected': rejected_count, 'skipped': skipped})
+
+    @action(detail=False, methods=['post'])
+    def bulk_unflag(self, request):
+        """Dismiss open flags on multiple flagged aggregates and restore them to
+        approved (Manager/admin) — the bulk form of ``unflag``."""
+        if not can_approve_aggregates(request.user):
+            return Response({'error': 'admin or manager access required'}, status=status.HTTP_403_FORBIDDEN)
+        raw_ids = request.data.get('ids', [])
+        if not isinstance(raw_ids, list) or not raw_ids:
+            return Response({'error': 'ids list required'}, status=status.HTTP_400_BAD_REQUEST)
+        notes = str(request.data.get('notes') or '').strip() or 'Verified correct by admin.'
+        aggregate_ids = []
+        for value in raw_ids:
+            try:
+                aggregate_ids.append(int(value))
+            except (TypeError, ValueError):
+                continue
+        if not aggregate_ids:
+            return Response({'error': 'ids list required'}, status=status.HTTP_400_BAD_REQUEST)
+
+        reviewed_at = timezone.now()
+        affected_pairs = set()
+        with transaction.atomic():
+            rows = list(
+                self.get_queryset().filter(
+                    id__in=aggregate_ids, status='flagged',
+                ).values(*self._BULK_ROW_FIELDS)
+            )
+            found_ids = {row['id'] for row in rows}
+            affected_pairs = {(row['project_id'], row['indicator_id']) for row in rows}
+            unflagged_count = 0
+            if found_ids:
+                unflagged_count = Aggregate.objects.filter(id__in=found_ids).update(
+                    status='approved', copy_paste_verified=True, reviewed_at=reviewed_at,
+                    reviewed_by_id=request.user.id, updated_at=reviewed_at,
+                )
+                AggregateFact.objects.filter(aggregate_id__in=found_ids).update(status='approved')
+                Flag.objects.filter(
+                    content_type='aggregate', object_id__in=found_ids,
+                    status__in=['open', 'in_progress'],
+                ).update(status='dismissed', resolution_notes=notes,
+                         resolved_at=reviewed_at, resolved_by_id=request.user.id)
+            skipped = len(set(aggregate_ids) - found_ids)
+
+        for project_id, indicator_id in affected_pairs:
+            sync_project_indicator_total(project_id, indicator_id)
+        for row in rows:
+            if row['id'] not in found_ids:
+                continue
+            record_audit_event(
+                action='unflag', request=request, object_type='aggregate',
+                object_id=row['id'],
+                description=f"Aggregate {row['id']} flags dismissed and restored to approved (bulk).",
+                metadata={'organization_id': row.get('organization_id'),
+                          'project_id': row.get('project_id'), 'bulk': True},
+            )
+        self._notify_bulk_status(rows, found_ids, 'approved')
+        return Response({'unflagged': unflagged_count, 'skipped': skipped})
+
     @action(detail=False, methods=['post'])
     def bulk_delete(self, request):
         """Delete multiple queued aggregates at once."""
@@ -2845,11 +3024,27 @@ class AggregateViewSet(IdempotentMutationMixin, viewsets.ModelViewSet):
             object_id=aggregate.id,
             organization=aggregate.organization,
             created_by=request.user,
+            # Persist the structured reason/severity (not just free text) so the
+            # Flags views and the correction modal can show + triage by reason.
+            metadata={'review': {'reason': reason, 'severity': severity, 'origin': 'review'}},
         )
-        flagged_aggregate = self._mark_review_state(aggregate, 'flagged')
+        # Carry the reason (+ any description) into the submitter's notification so
+        # they see exactly what to fix. Keep it short — the record link has detail.
+        notify_detail = description or self._humanize_flag_reason(reason)
+        flagged_aggregate = self._mark_review_state(aggregate, 'flagged', detail=notify_detail)
         response_data = AggregateSerializer(flagged_aggregate).data
         response_data['flag_id'] = flag.id
         return Response(response_data)
+
+    @staticmethod
+    def _humanize_flag_reason(reason: str) -> str:
+        return {
+            'duplicate': 'Possible duplicate',
+            'incorrect_data': 'Incorrect data',
+            'suspicious': 'Suspicious value',
+            'incomplete': 'Incomplete data',
+            'other': 'Flagged for review',
+        }.get(str(reason or '').strip(), 'Flagged for review')
 
     @action(detail=True, methods=['post'])
     def reject(self, request, pk=None):
@@ -2890,6 +3085,86 @@ class AggregateViewSet(IdempotentMutationMixin, viewsets.ModelViewSet):
             description=f'Aggregate {aggregate.id} flags dismissed and restored to approved.',
         )
         return Response(AggregateSerializer(aggregate).data)
+
+    @action(detail=True, methods=['post'])
+    def affirm_correct(self, request, pk=None):
+        """Submitter-side resolution: assert a flagged value is correct as-is.
+
+        A reviewer who flags a record today leaves the submitter two choices:
+        change the value (auto-resolves the flag) or wait for a Manager to
+        ``unflag``. There was no way for the submitter to say "this value is
+        actually right, here's why" — re-entering the same number is a no-op that
+        leaves the record stuck flagged. This action gives them that path:
+
+          * requires a justification note (recorded as a flag comment),
+          * does NOT change the value and does NOT approve it (separation of
+            duties — only a Manager approves),
+          * moves the record ``flagged`` → ``pending`` so it re-enters the review
+            queue, and marks the open flag ``in_progress`` so the reviewer sees it
+            is awaiting their decision with the submitter's explanation attached.
+
+        Scope: the caller must be able to WRITE this record (same gate as editing
+        its value), so an unrelated org cannot clear another's flag.
+        """
+        aggregate = self.get_object()
+        if aggregate.status != 'flagged':
+            return Response(
+                {'detail': 'Only a flagged record can be affirmed as correct.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        note = str(request.data.get('note') or request.data.get('notes') or '').strip()
+        if not note:
+            return Response(
+                {'detail': 'A short explanation of why the value is correct is required.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        # Submitter-side write gate (role + org-in-project + indicator assignment +
+        # training/live boundary) — identical to editing the record's value.
+        self._assert_write_scope(
+            project=aggregate.project,
+            organization=aggregate.organization,
+            indicator=aggregate.indicator,
+        )
+        previous_status = aggregate.status
+        with transaction.atomic():
+            open_flags = list(Flag.objects.filter(
+                content_type='aggregate',
+                object_id=aggregate.id,
+                status__in=['open', 'in_progress'],
+            ))
+            for flag in open_flags:
+                FlagComment.objects.create(
+                    flag=flag,
+                    content=f'Submitter affirms the value is correct: {note}',
+                    created_by=request.user,
+                )
+                if flag.status == 'open':
+                    flag.status = 'in_progress'
+                    flag.save(update_fields=['status', 'updated_at'])
+            aggregate.status = 'pending'
+            aggregate.reviewed_at = None
+            aggregate.reviewed_by = None
+            aggregate.save(update_fields=['status', 'reviewed_at', 'reviewed_by', 'updated_at'])
+        # Tell the reviewers it is back in their queue (not the submitter — they
+        # are the actor here), mirroring a fresh submission.
+        self._notify_pending_submission(aggregate)
+        record_audit_event(
+            action='update',
+            request=request,
+            object_type='aggregate',
+            object_id=aggregate.id,
+            organization=aggregate.organization,
+            project=aggregate.project,
+            description=(
+                f'Aggregate {aggregate.id} affirmed-correct by submitter '
+                f'(status {previous_status} → pending); value unchanged.'
+            ),
+            metadata={'previous_status': previous_status, 'new_status': 'pending',
+                      'affirm_note': note, 'flags_touched': [f.id for f in open_flags]},
+        )
+        response_data = AggregateSerializer(aggregate).data
+        response_data['affirmed'] = True
+        return Response(response_data)
 
     @action(detail=False, methods=['post'])
     def detect_copy_paste(self, request):

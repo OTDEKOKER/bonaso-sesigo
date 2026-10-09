@@ -111,7 +111,7 @@ class FlagFilterSet(django_filters.FilterSet):
 
     class Meta:
         model = Flag
-        fields = ["flag_type", "status", "priority", "organization", "assigned_to", "content_type"]
+        fields = ["flag_type", "status", "priority", "organization", "assigned_to", "content_type", "object_id"]
 
     @staticmethod
     def _to_int(value):
