@@ -24,6 +24,7 @@ import {
 } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { FlagModal } from "@/components/flags/FlagModal";
+import { FlagResolutionPanel } from "@/components/aggregates/FlagResolutionPanel";
 import { ConfirmDelete } from "@/components/reuseables";
 import { useToast } from "@/hooks/use-toast";
 import {
@@ -92,6 +93,14 @@ type AggregateReviewQueueProps = {
   ) => Promise<void>;
   onApproveAll: (aggregateIds: string[]) => Promise<void>;
   onDeleteAll: (aggregateIds: string[]) => Promise<void>;
+  // Batch resolution (Manager/admin): reject or dismiss-flags-and-approve the
+  // currently filtered queue rows. Optional so the submitter correction queue
+  // (which never shows these) can omit them.
+  onRejectAll?: (aggregateIds: string[]) => Promise<void>;
+  onUnflagAll?: (aggregateIds: string[]) => Promise<void>;
+  // Called after an in-panel resolution (e.g. affirm-correct) so the parent can
+  // refresh the queue — the panel bypasses onUpdate.
+  onResolved?: () => void;
   onUpdate: (
     aggregateId: string,
     payload: {
@@ -246,6 +255,9 @@ export function AggregateReviewQueue(props: AggregateReviewQueueProps) {
     onApprove,
     onApproveAll,
     onDeleteAll,
+    onRejectAll,
+    onUnflagAll,
+    onResolved,
     onFlag,
     onUpdate,
     onDelete,
@@ -439,6 +451,16 @@ export function AggregateReviewQueue(props: AggregateReviewQueueProps) {
     canApproveRows && Boolean(canBulkApproveAll) && mode === "review" && bulkApproveableItems.length > 0;
   const canShowBulkDeleteAll =
     canApproveRows && Boolean(canBulkApproveAll) && mode === "review" && bulkDeletableItems.length > 0;
+  // Batch resolution sets: reject covers every non-draft queue row; unflag only
+  // the flagged ones (dismiss-and-approve). Shown to Managers/admins in review.
+  const bulkRejectableItems = filteredItems.filter(
+    (item) => item.status === "pending" || item.status === "reviewed" || item.status === "flagged",
+  );
+  const bulkFlaggedItems = filteredItems.filter((item) => item.status === "flagged");
+  const canShowBulkReject =
+    canApproveRows && Boolean(onRejectAll) && mode === "review" && bulkRejectableItems.length > 0;
+  const canShowBulkUnflag =
+    canApproveRows && Boolean(onUnflagAll) && mode === "review" && bulkFlaggedItems.length > 0;
 
   const activeCorrectionConfig = useMemo(() => {
     if (!reviewingAggregate) return null;
@@ -974,6 +996,46 @@ export function AggregateReviewQueue(props: AggregateReviewQueueProps) {
                   </Button>
                 ) : null}
 
+                {canShowBulkUnflag ? (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="h-8 border-border bg-background px-3 text-foreground hover:bg-muted"
+                    disabled={Boolean(actingAggregateId)}
+                    onClick={async () => {
+                      const ids = bulkFlaggedItems.map((item) => String(item.id));
+                      const confirmed = window.confirm(
+                        `Dismiss flags and approve all ${ids.length} flagged aggregate${ids.length === 1 ? "" : "s"}? ` +
+                          "Use this only when the flagged values have been verified correct.",
+                      );
+                      if (!confirmed) return;
+                      await onUnflagAll?.(ids);
+                    }}
+                  >
+                    {`Approve flagged (${bulkFlaggedItems.length})`}
+                  </Button>
+                ) : null}
+
+                {canShowBulkReject ? (
+                  <Button
+                    variant="destructive"
+                    size="sm"
+                    className="h-8 px-3"
+                    disabled={Boolean(actingAggregateId)}
+                    onClick={async () => {
+                      const ids = bulkRejectableItems.map((item) => String(item.id));
+                      const confirmed = window.confirm(
+                        `Reject all ${ids.length} queued aggregate${ids.length === 1 ? "" : "s"}? ` +
+                          "Rejected rows will not appear in reporting.",
+                      );
+                      if (!confirmed) return;
+                      await onRejectAll?.(ids);
+                    }}
+                  >
+                    {`Reject all (${bulkRejectableItems.length})`}
+                  </Button>
+                ) : null}
+
                 {hasActiveFilters ? (
                   <Button
                     variant="ghost"
@@ -1403,6 +1465,17 @@ export function AggregateReviewQueue(props: AggregateReviewQueueProps) {
                     ) : null}
                   </div>
                 </section>
+
+                {reviewingAggregate && (reviewingAggregate.status === "flagged" || isCorrectionMode) ? (
+                  <FlagResolutionPanel
+                    aggregateId={reviewingAggregate.id}
+                    allowAffirm={isCorrectionMode}
+                    onAffirmed={() => {
+                      setReviewingAggregate(null);
+                      onResolved?.();
+                    }}
+                  />
+                ) : null}
 
                 {latestFlagEntry?.comment ? (
                   <section className="rounded-2xl border border-amber-200 bg-amber-50 p-5 shadow-sm">

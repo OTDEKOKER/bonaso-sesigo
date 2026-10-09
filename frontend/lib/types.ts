@@ -622,6 +622,15 @@ export type FlagType = 'data_quality' | 'follow_up' | 'urgent' | 'review' | 'oth
 export type FlagStatus = 'open' | 'in_progress' | 'resolved' | 'dismissed'
 export type FlagPriority = 'low' | 'medium' | 'high' | 'critical'
 
+export interface FlagComment {
+  id: string
+  flag: string
+  content: string
+  created_at: string
+  created_by?: string | null
+  created_by_name?: string
+}
+
 export interface Flag {
   id: string
   flag_type: FlagType
@@ -638,6 +647,10 @@ export interface Flag {
   resolved_by?: string | null
   created_at: string
   updated_at: string
+  // Structured review reason/severity (and DQ engine payload), set server-side.
+  metadata?: Record<string, unknown> | null
+  comments?: FlagComment[]
+  comments_count?: number
 }
 
 // Navigation Types

@@ -716,6 +716,74 @@ export function useAggregateReviewActions(args: AggregateReviewActionsArgs) {
     [mutate, mutateQueue, requireOnlineReviewAction, toast],
   );
 
+  const handleBulkRejectAggregates = useCallback(
+    async (aggregateIds: string[]) => {
+      if (!requireOnlineReviewAction("Bulk reject")) return;
+      const ids = aggregateIds
+        .map((aggregateId) => Number(aggregateId))
+        .filter((aggregateId) => Number.isFinite(aggregateId));
+      if (ids.length === 0) return;
+
+      setActingAggregateId("bulk");
+      try {
+        const result = await aggregatesService.bulkReject(ids);
+        await mutate();
+        void mutateQueue?.();
+        toast({
+          title: "Aggregates rejected",
+          description:
+            result.skipped > 0
+              ? `${result.rejected} aggregate(s) rejected. ${result.skipped} skipped.`
+              : `${result.rejected} aggregate(s) rejected.`,
+        });
+      } catch (error) {
+        console.error("Failed to bulk reject aggregates", error);
+        toast({
+          title: "Bulk reject failed",
+          description: error instanceof Error ? error.message : "Unable to reject these aggregates.",
+          variant: "destructive",
+        });
+      } finally {
+        setActingAggregateId(null);
+      }
+    },
+    [mutate, mutateQueue, requireOnlineReviewAction, toast],
+  );
+
+  const handleBulkUnflagAggregates = useCallback(
+    async (aggregateIds: string[]) => {
+      if (!requireOnlineReviewAction("Bulk unflag")) return;
+      const ids = aggregateIds
+        .map((aggregateId) => Number(aggregateId))
+        .filter((aggregateId) => Number.isFinite(aggregateId));
+      if (ids.length === 0) return;
+
+      setActingAggregateId("bulk");
+      try {
+        const result = await aggregatesService.bulkUnflag(ids);
+        await mutate();
+        void mutateQueue?.();
+        toast({
+          title: "Flags dismissed",
+          description:
+            result.skipped > 0
+              ? `${result.unflagged} record(s) restored to approved. ${result.skipped} skipped.`
+              : `${result.unflagged} record(s) restored to approved.`,
+        });
+      } catch (error) {
+        console.error("Failed to bulk unflag aggregates", error);
+        toast({
+          title: "Bulk unflag failed",
+          description: error instanceof Error ? error.message : "Unable to restore these aggregates.",
+          variant: "destructive",
+        });
+      } finally {
+        setActingAggregateId(null);
+      }
+    },
+    [mutate, mutateQueue, requireOnlineReviewAction, toast],
+  );
+
   const handleFlagAggregate = useCallback(
     async (
       aggregateId: string,
@@ -826,6 +894,8 @@ export function useAggregateReviewActions(args: AggregateReviewActionsArgs) {
     handleApproveAggregate,
     handleBulkApproveAggregates,
     handleBulkDeleteAggregates,
+    handleBulkRejectAggregates,
+    handleBulkUnflagAggregates,
     handleDeleteAggregate,
     handleFlagAggregate,
     handleReviewAggregate,

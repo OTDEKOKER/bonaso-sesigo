@@ -461,6 +461,30 @@ export const aggregatesService = {
     return normalizeAggregate(data);
   },
 
+  /**
+   * Submitter asserts a flagged value is correct as-is (no value change).
+   * Record re-enters review as pending; the flag goes in_progress with the note.
+   * Django endpoint: POST /api/aggregates/:id/affirm_correct/
+   */
+  async affirmCorrect(id: number, note: string): Promise<Aggregate> {
+    const { data } = await api.post<Aggregate>(`/aggregates/${id}/affirm_correct/`, { note });
+    return normalizeAggregate(data);
+  },
+
+  async bulkReject(ids: number[]): Promise<{ rejected: number; skipped: number }> {
+    const { data } = await api.post<{ rejected: number; skipped: number }>(
+      '/aggregates/bulk_reject/', { ids }, { timeoutMs: 120_000 },
+    );
+    return data;
+  },
+
+  async bulkUnflag(ids: number[], notes?: string): Promise<{ unflagged: number; skipped: number }> {
+    const { data } = await api.post<{ unflagged: number; skipped: number }>(
+      '/aggregates/bulk_unflag/', { ids, notes: notes || '' }, { timeoutMs: 120_000 },
+    );
+    return data;
+  },
+
   async detectCopyPaste(params?: {
     min_count?: number;
     tolerance?: number;

@@ -1225,6 +1225,8 @@ function AggregatesPageContent() {
     handleApproveAggregate,
     handleBulkApproveAggregates,
     handleBulkDeleteAggregates,
+    handleBulkRejectAggregates,
+    handleBulkUnflagAggregates,
     handleDeleteAggregate,
     handleFlagAggregate,
     handleReviewAggregate,
@@ -1856,6 +1858,9 @@ function AggregatesPageContent() {
                 onApprove={handleApproveAggregate}
                 onApproveAll={handleBulkApproveAggregates}
                 onDeleteAll={handleBulkDeleteAggregates}
+                onRejectAll={handleBulkRejectAggregates}
+                onUnflagAll={handleBulkUnflagAggregates}
+                onResolved={() => { void mutateQueue(); void scheduleBrowseRefresh(); }}
                 onFlag={handleFlagAggregate}
                 onUpdate={handleUpdateAggregate}
                 onDelete={handleDeleteAggregate}
@@ -1900,6 +1905,7 @@ function AggregatesPageContent() {
           onApprove={handleApproveAggregate}
           onApproveAll={handleBulkApproveAggregates}
           onDeleteAll={handleBulkDeleteAggregates}
+          onResolved={() => { void mutateQueue(); void scheduleBrowseRefresh(); }}
           onFlag={handleFlagAggregate}
           onUpdate={handleUpdateAggregate}
           onDelete={handleDeleteAggregate}

@@ -6,7 +6,7 @@
  */
 
 import { api, fetchWithAuth, normalizeApiError, type PaginatedResponse } from '../client';
-import type { Flag } from '@/lib/types';
+import type { Flag, FlagComment } from '@/lib/types';
 
 // ============================================================================
 // Types
@@ -184,6 +184,7 @@ export interface FlagFilters {
   organization?: string;
   assigned_to?: string;
   content_type?: string;
+  object_id?: string;
   // Cross-system filters resolved server-side (project/indicator via the linked
   // aggregate, coordinator via the project org hierarchy, category from metadata).
   project?: string;
@@ -705,6 +706,15 @@ export const flagsService = {
       by_type: Array<{ flag_type: string; count: number }>;
       by_priority: Array<{ priority: string; count: number }>;
     }>('/flags/stats/');
+    return data;
+  },
+
+  /**
+   * Add a comment to a flag (reviewer ↔ submitter discussion thread).
+   * Django endpoint: POST /api/flags/:id/add_comment/
+   */
+  async addComment(id: number, content: string): Promise<FlagComment> {
+    const { data } = await api.post<FlagComment>(`/flags/${id}/add_comment/`, { content });
     return data;
   },
 
