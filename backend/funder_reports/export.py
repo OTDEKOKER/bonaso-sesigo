@@ -11,12 +11,122 @@ from datetime import datetime
 from io import BytesIO
 
 from openpyxl import Workbook
+from openpyxl.chart import BarChart, LineChart, PieChart, Reference
 from openpyxl.styles import Font
+from openpyxl.utils import get_column_letter
 
 _COMPLIANCE_LABELS = {
     'submitted': 'Submitted', 'late': 'Late', 'not_submitted': 'Not submitted',
     'not_opened': 'Not opened', 'na': 'N/A',
 }
+
+# Chart types that render as a clustered/stacked/horizontal bar.
+_CHART_BAR_TYPES = {
+    'grouped_bar', 'stacked_bar', 'horizontal_bar', 'achieved_vs_target', 'cascade',
+}
+
+
+def _figure_sheet_name(number: str, title: str, idx: int, used: set) -> str:
+    """A unique, Excel-legal (<=31 char, no []:*?/\\) sheet name for a figure."""
+    base = (number or f'Fig {idx}').strip() or f'Fig {idx}'
+    for ch in '[]:*?/\\':
+        base = base.replace(ch, ' ')
+    base = base[:28].strip() or f'Fig {idx}'
+    name, k = base, 1
+    while name in used:
+        k += 1
+        name = f'{base[:26]} {k}'
+    used.add(name)
+    return name
+
+
+def _embed_chart(ws, fig: dict, *, header_row: int, first_row: int, last_row: int, n_value_cols: int):
+    """Embed a native chart over an already-written table. The table is assumed to
+    have category labels in column 1 and ``n_value_cols`` numeric series in columns
+    2..(1+n) with series names on ``header_row`` and data on ``first_row..last_row``.
+    Charts are anchored to the right of the table so they never cover the numbers."""
+    if last_row < first_row or n_value_cols < 1:
+        return
+    ctype = fig.get('chart_type')
+    if ctype in _CHART_BAR_TYPES:
+        chart = BarChart()
+        chart.type = 'bar' if ctype == 'horizontal_bar' else 'col'
+        chart.grouping = 'stacked' if ctype == 'stacked_bar' else 'clustered'
+        if ctype == 'stacked_bar':
+            chart.overlap = 100
+    elif ctype == 'pie':
+        chart = PieChart()
+    elif ctype == 'line':
+        chart = LineChart()
+    else:
+        chart = BarChart()
+        chart.type = 'col'
+        chart.grouping = 'clustered'
+    chart.title = f"{fig.get('figure_number', '')} {fig.get('title', '')}".strip()
+    chart.height, chart.width = 9, 20
+    data = Reference(ws, min_col=2, max_col=1 + n_value_cols, min_row=header_row, max_row=last_row)
+    cats = Reference(ws, min_col=1, min_row=first_row, max_row=last_row)
+    chart.add_data(data, titles_from_data=True)
+    chart.set_categories(cats)
+    if isinstance(chart, (BarChart, LineChart)):
+        chart.y_axis.title = 'No. of People'
+    ws.add_chart(chart, f'{get_column_letter(n_value_cols + 4)}2')
+
+
+def _write_figure_table_and_chart(ws, fig: dict):
+    """Write one figure's title + data table (or compliance matrix) onto ``ws`` and,
+    for chartable figures, embed a native chart. Shared by the whole-report export
+    and the single-figure export so both render identical tables + graphs."""
+    ws.cell(row=1, column=1,
+            value=f"{fig.get('figure_number', '')} {fig.get('title', '')}".strip()).font = Font(bold=True, size=12)
+    bold = Font(bold=True)
+
+    compliance = fig.get('compliance')
+    if compliance and compliance.get('rows'):
+        quarters = compliance['quarters']
+        for c, h in enumerate(['Coordinator / CSO'] + quarters, start=1):
+            ws.cell(row=3, column=c, value=h).font = bold
+        for i, row in enumerate(compliance['rows']):
+            r = 4 + i
+            ws.cell(row=r, column=1, value=row['coordinator'])
+            for j, cell in enumerate(row['cells']):
+                ws.cell(row=r, column=2 + j, value=_COMPLIANCE_LABELS.get(cell['status'], cell['status']))
+        ws.column_dimensions['A'].width = 32
+        return
+
+    categories = fig.get('categories', [])
+    series = fig.get('series', [])
+    if not categories or not series:
+        ws.cell(row=3, column=1, value=f"Total: {fig.get('totals', {}).get('total')}")
+        return
+
+    target = fig.get('target')
+    header = ['Category'] + [s['name'] for s in series] + (['Target'] if target else [])
+    if fig.get('achievement_percent'):
+        header.append('Achievement %')
+    for c, h in enumerate(header, start=1):
+        ws.cell(row=3, column=c, value=h).font = bold
+    for i, cat in enumerate(categories):
+        r = 4 + i
+        ws.cell(row=r, column=1, value=cat)
+        col = 2
+        for s in series:
+            ws.cell(row=r, column=col, value=s['data'][i] if i < len(s['data']) else None)
+            col += 1
+        if target:
+            ws.cell(row=r, column=col, value=target[i] if i < len(target) else None)
+            col += 1
+        if fig.get('achievement_percent'):
+            ap = fig['achievement_percent']
+            ws.cell(row=r, column=col, value=ap[i] if i < len(ap) else None)
+    ws.column_dimensions['A'].width = 36
+
+    last_row = 3 + len(categories)
+    if fig.get('narrative'):
+        ws.cell(row=last_row + 2, column=1, value=fig['narrative'])
+    # Chart over the series (+ target), excluding the Achievement % column.
+    n_value_cols = len(series) + (1 if target else 0)
+    _embed_chart(ws, fig, header_row=3, first_row=4, last_row=last_row, n_value_cols=n_value_cols)
 
 
 def _write_context_sheet(wb, payload, user):
@@ -118,6 +228,12 @@ def figure_to_xlsx(payload: dict, *, figure, user) -> bytes:
     ws.cell(row=tr, column=1, value='TOTAL').font = bold
     ws.cell(row=tr, column=2, value=totals.get('total'))
 
+    # Native chart over the series (+ target), excluding the Achievement % column.
+    if categories and series:
+        n_value_cols = len(series) + (1 if payload.get('target') else 0)
+        _embed_chart(ws, payload, header_row=row0, first_row=row0 + 1,
+                     last_row=row0 + len(categories), n_value_cols=n_value_cols)
+
     _write_context_sheet(wb, payload, user)
     buf = BytesIO()
     wb.save(buf)
@@ -211,88 +327,53 @@ def report_to_docx(*, template_name: str, period_label: str, sections: list, use
 
 
 def report_to_xlsx(*, template_name: str, period_label: str, sections: list, user) -> bytes:
-    """Render a WHOLE generated report to a single .xlsx worksheet: title block,
-    then every section and its active figures (data tables + narrative) stacked
-    vertically on ONE sheet. Consumes the same normalized figure payloads as
-    report_to_docx."""
+    """Render a WHOLE generated report to an .xlsx workbook: a Summary sheet (title +
+    one line per figure with its totals) then ONE sheet per active figure \u2014 each a
+    data table with a native embedded chart for chartable figures (bar / pie / line);
+    compliance/matrix figures render as a table. Consumes the same normalized figure
+    payloads as report_to_docx."""
     wb = Workbook()
-    ws = wb.active
-    ws.title = 'Report'
-    bold = Font(bold=True)
+    summ = wb.active
+    summ.title = 'Summary'
 
-    r = 1
-    ws.cell(row=r, column=1, value=template_name).font = Font(bold=True, size=14); r += 1
-    ws.cell(row=r, column=1, value=f'Reporting period: {period_label}'); r += 1
-    ws.cell(row=r, column=1,
-            value=(f'Generated by {getattr(user, "username", "")} on '
-                   f'{datetime.utcnow().strftime("%Y-%m-%d %H:%M UTC")}')); r += 1
-    ws.cell(row=r, column=1,
-            value=("Figures are generated from approved aggregate data within the "
-                   "generating user's permission scope.")); r += 2  # blank line after
+    summ.cell(row=1, column=1, value=template_name).font = Font(bold=True, size=14)
+    summ.cell(row=2, column=1, value=f'Reporting period: {period_label}')
+    summ.cell(row=3, column=1,
+              value=(f'Generated by {getattr(user, "username", "")} on '
+                     f'{datetime.utcnow().strftime("%Y-%m-%d %H:%M UTC")}'))
+    summ.cell(row=4, column=1,
+              value=("Figures are generated from approved aggregate data within the "
+                     "generating user's permission scope."))
+    summ.column_dimensions['A'].width = 80
 
+    r = 6
+    used: set = set()
+    idx = 0
     for section in sections:
         obj = section.get('objective_label')
-        ws.cell(row=r, column=1,
-                value=f"{obj + ': ' if obj else ''}{section.get('title', '')}").font = Font(bold=True, size=12)
+        summ.cell(row=r, column=1,
+                  value=f"{obj + ': ' if obj else ''}{section.get('title', '')}").font = Font(bold=True, size=12)
         r += 1
         figures = section.get('figures', [])
         if not figures:
-            ws.cell(row=r, column=1, value='No active figures in this section.'); r += 2
+            summ.cell(row=r, column=1, value='No active figures in this section.')
+            r += 2
             continue
         for fig in figures:
+            idx += 1
             label = f"{fig.get('figure_number', '')} {fig.get('title', '')}".strip()
-            ws.cell(row=r, column=1, value=label).font = bold; r += 1
             totals = fig.get('totals', {})
             meta = [f"Total: {totals.get('total')}"]
             if totals.get('target') is not None:
                 meta.append(f"Target: {totals.get('target')}")
             if totals.get('achievement_percent') is not None:
                 meta.append(f"Achievement: {totals.get('achievement_percent')}%")
-            ws.cell(row=r, column=1, value=' \u00b7 '.join(str(m) for m in meta)); r += 1
-
-            compliance = fig.get('compliance')
-            if compliance and compliance.get('rows'):
-                quarters = compliance['quarters']
-                for c, h in enumerate(['Coordinator / CSO'] + quarters, start=1):
-                    ws.cell(row=r, column=c, value=h).font = bold
-                r += 1
-                for row in compliance['rows']:
-                    ws.cell(row=r, column=1, value=row['coordinator'])
-                    for j, cell in enumerate(row['cells']):
-                        ws.cell(row=r, column=2 + j,
-                                value=_COMPLIANCE_LABELS.get(cell['status'], cell['status']))
-                    r += 1
-            else:
-                header = ['Category'] + [s['name'] for s in fig.get('series', [])]
-                if fig.get('target'):
-                    header.append('Target')
-                if fig.get('achievement_percent'):
-                    header.append('Achievement %')
-                for c, h in enumerate(header, start=1):
-                    ws.cell(row=r, column=c, value=h).font = bold
-                r += 1
-                categories = fig.get('categories', [])
-                series = fig.get('series', [])
-                for i, cat in enumerate(categories):
-                    ws.cell(row=r, column=1, value=cat)
-                    col = 2
-                    for s in series:
-                        ws.cell(row=r, column=col, value=s['data'][i] if i < len(s['data']) else None)
-                        col += 1
-                    if fig.get('target'):
-                        tgt = fig['target']
-                        ws.cell(row=r, column=col, value=tgt[i] if i < len(tgt) else None)
-                        col += 1
-                    if fig.get('achievement_percent'):
-                        ap = fig['achievement_percent']
-                        ws.cell(row=r, column=col, value=ap[i] if i < len(ap) else None)
-                    r += 1
-                ws.cell(row=r, column=1, value='TOTAL').font = bold
-                ws.cell(row=r, column=2, value=totals.get('total')); r += 1
-
-            if fig.get('narrative'):
-                ws.cell(row=r, column=1, value=fig['narrative']); r += 1
-            r += 1  # blank row between figures
+            meta_str = ' \u00b7 '.join(str(m) for m in meta)
+            summ.cell(row=r, column=1, value=label + '  \u2014  ' + meta_str)
+            r += 1
+            name = _figure_sheet_name(fig.get('figure_number', ''), fig.get('title', ''), idx, used)
+            _write_figure_table_and_chart(wb.create_sheet(name), fig)
+        r += 1
 
     buf = BytesIO()
     wb.save(buf)
