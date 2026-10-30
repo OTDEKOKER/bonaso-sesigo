@@ -188,7 +188,13 @@ USE_TZ = True
 # Static files (CSS, JavaScript, Images)
 STATIC_URL = 'static/'
 STATIC_ROOT = BASE_DIR / 'staticfiles'
-STATICFILES_STORAGE = 'whitenoise.storage.CompressedManifestStaticFilesStorage'
+# Django 4.2+ unified storages API (replaces the deprecated STATICFILES_STORAGE).
+# `default` keeps Django's built-in filesystem storage for media; `staticfiles`
+# preserves the existing WhiteNoise compressed+manifest behaviour unchanged.
+STORAGES = {
+    'default': {'BACKEND': 'django.core.files.storage.FileSystemStorage'},
+    'staticfiles': {'BACKEND': 'whitenoise.storage.CompressedManifestStaticFilesStorage'},
+}
 
 # Media files
 MEDIA_URL = 'media/'

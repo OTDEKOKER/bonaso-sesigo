@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
-import { render, screen, fireEvent } from "@testing-library/react";
+import { render, screen, fireEvent, within } from "@testing-library/react";
 
 // Mock the data hook so the page renders from a fixture (no API/DB/auth needed).
 // The RAG status pills below still exercise the REAL performance-status engine.
@@ -11,38 +11,48 @@ vi.mock("@/lib/executive/use-executive-data", () => ({
   useExecutiveData: () => ({
     isLoading: false,
     hasError: false,
+    // Only `organizations` and `servicePathways` are read from insights today.
     insights: {
       organizations: [
         { label: "MBGE", value: 920, target: 1000, percentage: 92 },
         { label: "BONELA", value: 640, target: 1000, percentage: 64 },
       ],
-      trend: [
-        { period: "Q1", HIV: 60 },
-        { period: "Q2", HIV: 82 },
-      ],
-      trendSeries: [{ key: "HIV", label: "HIV testing", color: "#0EA5E9" }],
-      reportingOrganizationsCount: 7,
+      servicePathways: [],
     },
     recentSubmissions: [
       { organization: "TEBELOPELE", indicator: "HIV tests", period: "Q1 2026/27", submittedOn: "2026-05-13", status: "approved" },
     ],
     reportedOrganizations: ["MBGE Core", "BOCHAIP"],
     notReportedOrganizations: ["BOFABONETHA"],
+    // Status now classifies achieved-vs-EXPECTED-to-date (pace): 850/1000=85% -> On track,
+    // 300/1000=30% -> Off track, via the REAL getPerformanceStatusFromValues engine.
     indicatorMetrics: [
-      { indicatorId: "1", label: "HIV tests conducted", value: 850, target: 1000, percentage: 85 },
-      { indicatorId: "2", label: "Condoms distributed", value: 300, target: 1000, percentage: 30 },
+      { indicatorId: "1", label: "HIV tests conducted", value: 850, target: 1000, expected: 1000, percentage: 85 },
+      { indicatorId: "2", label: "Condoms distributed", value: 300, target: 1000, expected: 1000, percentage: 30 },
     ],
+    periodFraction: 0.5,
+    // Pace-aware KPI contract (the dashboard moved from raw on-track counts to pace).
     kpis: {
       overallPct: 74,
-      overallStatus: { status: "at-risk", label: "At risk", color: "#F59E0B" },
+      overallPaceStatus: { status: "at-risk", label: "At risk", color: "#F59E0B" },
       targetedOverall: true,
-      onTrack: 2,
+      onPace: 2,
+      behindPace: 1,
       indicatorsTargeted: 4,
-      indicatorCount: 4,
       totalAchieved: 2950,
       totalTarget: 4000,
-      reportingOrganizations: 7,
-      scopedOrgCount: 7,
+      dominantShare: 0,
+      dominantLabel: "",
+    },
+    // Reporting = indicator-level completeness + org submission split.
+    reportingAnalysis: {
+      orgsExpected: 7,
+      orgsSubmitted: 7,
+      cellsExpected: 150,
+      cellsReported: 120,
+      completenessPct: 80,
+      byCoordinator: [],
+      byDistrict: [],
     },
     options: { projects: [], coordinators: [], organizations: [], districts: [], indicators: [] },
   }),
@@ -55,8 +65,8 @@ describe("ExecutiveDashboardPage", () => {
     render(<ExecutiveDashboardPage />);
     expect(screen.getByText("Executive Dashboard")).toBeTruthy();
     expect(screen.getByText("74%")).toBeTruthy();            // Overall Achievement
-    expect(screen.getByText("2 / 4")).toBeTruthy();          // Indicators On Track
-    expect(screen.getByText("7 / 7")).toBeTruthy();          // Reporting Organisations
+    expect(screen.getByText("2 / 4")).toBeTruthy();          // Indicators On Pace (onPace / indicatorsTargeted)
+    expect(screen.getByText("7 / 7")).toBeTruthy();          // Organisations Submitted (orgsSubmitted / orgsExpected)
     expect(screen.getByText("2,950")).toBeTruthy();          // Total Achieved
   });
 
@@ -73,26 +83,31 @@ describe("ExecutiveDashboardPage", () => {
     render(<ExecutiveDashboardPage />);
     expect(screen.getByText("Top Performing Organisations")).toBeTruthy();
     expect(screen.getByText("MBGE")).toBeTruthy();
-    expect(screen.getByText("Indicators Requiring Attention")).toBeTruthy();
+    // "Indicators Requiring Attention" was renamed to "Indicators Behind Pace" (also a KPI
+    // card label), so it appears more than once — assert presence rather than uniqueness.
+    expect(screen.getAllByText("Indicators Behind Pace").length).toBeGreaterThan(0);
     expect(screen.getByText("Reporting Compliance")).toBeTruthy();
     expect(screen.getByText("Recent Data Submissions")).toBeTruthy();
     expect(screen.getByText("TEBELOPELE")).toBeTruthy();
   });
 
-  it("renders the Indicator Performance Mix pie (canonical RAG portfolio breakdown)", () => {
+  it("renders the Indicator Pace Mix pie (canonical RAG portfolio breakdown)", () => {
     render(<ExecutiveDashboardPage />);
-    expect(screen.getByText("Indicator Performance Mix")).toBeTruthy();
-    // 1 on-track (85%) + 1 off-track (30%) of 2 targeted → 50% on track+ (center label);
-    // "on track+" only renders in the non-empty pie, so this confirms the analysis ran.
-    expect(screen.getByText("on track+")).toBeTruthy();
+    expect(screen.getByText("Indicator Pace Mix")).toBeTruthy();
+    // The center label ("on pace") only renders in the non-empty pie, so its presence
+    // confirms the pace analysis ran over the 2 targeted indicators.
+    expect(screen.getByText("on pace")).toBeTruthy();
   });
 
-  it("clicking Reporting Organisations opens a dialog listing reported vs not-reported orgs", () => {
+  it("clicking Organisations Submitted opens a dialog listing reported vs not-reported orgs", () => {
     render(<ExecutiveDashboardPage />);
-    fireEvent.click(screen.getByRole("button", { name: "Reporting Organisations" }));
-    expect(screen.getByText(/Reported \(2\)/)).toBeTruthy();
-    expect(screen.getByText(/Not reported \(1\)/)).toBeTruthy();
-    expect(screen.getByText("MBGE Core")).toBeTruthy();
-    expect(screen.getByText("BOFABONETHA")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /Organisations Submitted/ }));
+    // Scope to the dialog: a non-reporting org (BOFABONETHA) also shows in the
+    // background "Not Yet Submitted" panel, so query within the opened dialog.
+    const dialog = screen.getByRole("dialog");
+    expect(within(dialog).getByText(/Reported \(2\)/)).toBeTruthy();
+    expect(within(dialog).getByText(/Not reported \(1\)/)).toBeTruthy();
+    expect(within(dialog).getByText("MBGE Core")).toBeTruthy();
+    expect(within(dialog).getByText("BOFABONETHA")).toBeTruthy();
   });
 });

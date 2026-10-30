@@ -33,7 +33,12 @@ vi.mock("@/components/auth/idle-logout", () => ({ IdleLogout: () => null }))
 vi.mock("@/lib/permissions/module-permissions", () => ({
   useModulePermissions: () => ({ canView: () => true }),
 }))
-vi.mock("@/lib/permissions/module-routes", () => ({ moduleForPath: () => null }))
+vi.mock("@/lib/permissions/module-routes", () => ({
+  moduleForPath: () => null,
+  // The layout resolves a landing route once the gate is cleared; the mock must
+  // export it or the "gate gone" / "fail-open" paths throw on the missing export.
+  firstAccessibleRoute: () => "/dashboard",
+}))
 vi.mock("@/lib/permissions", () => ({ isPlatformAdmin: () => false }))
 vi.mock("@/lib/api", () => ({
   systemService: {
