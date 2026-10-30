@@ -153,6 +153,40 @@ implemented" below). Config files were **not** modified in this pass.
 - Added the two-mode architecture statement to the root `README.md`.
 - **No** config/container/DNS/auth/isolation changes. Cleanup actions in §10 are proposals.
 
+## 13b. Isolation enforcement & testing requirements (developer contract)
+
+**Any new or changed endpoint, service, or job that touches a mode-bearing model
+(`is_training` on projects/aggregates, or a direct `mode` field on analysis Report/
+ScheduledReport/SavedQuery) MUST honour the boundary:**
+
+- **Reads:** filter via `apply_training_filter(qs, request, <project_lookup>)` (project-scoped
+  models) or `apply_mode_field_filter(qs, request)` (direct-mode models). Never return an
+  unfiltered queryset over mode-bearing data from a request-scoped endpoint.
+- **Writes:** call `assert_project_write_allowed(request, project)` for project-scoped writes;
+  stamp direct-mode models with `request_mode_value(request)`. The admin `include_training`
+  ("all") read exception **must never** exempt a write.
+- **Background jobs** have no JWT: they must derive mode from a **stored** field (e.g.
+  `ScheduledReport.mode`) and filter accordingly — never assume live, never leave unfiltered.
+- **Caches** of mode-bearing data must key on `(user, mode, query)` via
+  `analysis.cache.build_scoped_cache_key` (or include `mode:` as `_build_message_analytics_cache_key` does).
+- **Funder/aggregate reports** read `AggregateFact` with `is_training=False` (live) — see
+  `funder_reports/generation.py`.
+
+### Regression tests that pin these controls
+- Token/mode: `users/tests_token_mode_claim.py` (claim stamping, `environment_access` both
+  directions, unknown→live, **refresh+rotation preserve mode**).
+- Write/read separation: `organizations/tests_training_separation.py`.
+- Admin exception (positive + **escalation-negative**): `organizations/tests_include_training_escalation.py`.
+- Funder-report training exclusion: `funder_reports/tests_training_isolation.py`.
+- Cache key isolation: `analysis/tests_cache_isolation.py`.
+- Reports/exports/scheduled: `analysis/test_report_isolation.py`, `uploads/tests_export_isolation.py`.
+
+### Known improvements (not security-blocking)
+- The admin `include_training` read exception is **not audit-logged**; adding a lightweight
+  audit entry when `should_include_training()` resolves true would close an observability gap.
+- Requiring an **explicit** `mode` at `request-token` (removing the live default) is a
+  possible hardening, pending a client-compatibility check (see the gap-closure report).
+
 ## 13. Verification performed (2026-10-30)
 - **Compose validity:** all 5 compose files YAML-parse cleanly (`frontend/compose.yaml`,
   `compose.server.yaml`, `compose.full-stack.example.yaml`, `compose.full-stack.local.yaml`,
