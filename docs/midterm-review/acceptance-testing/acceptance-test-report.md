@@ -94,7 +94,9 @@ environment, and each has a concrete unblock path:
 | — | No P0/P1 **code** defect surfaced by this pass | — | — | — |
 
 See [role-access-matrix.md](role-access-matrix.md), [workflow-results.md](workflow-results.md),
+[reporting-reconciliation.md](reporting-reconciliation.md),
 [live-training-verification.md](live-training-verification.md),
+[stakeholder-experience.md](stakeholder-experience.md),
 [stakeholder-demo-readiness.md](stakeholder-demo-readiness.md),
 [stakeholder-decisions.md](stakeholder-decisions.md),
 [remediation-roadmap.md](remediation-roadmap.md).
