@@ -23,6 +23,7 @@ repository rather than duplicating it, and distinguishes clearly between what wa
 | [system-audit.md](system-audit.md) | Prioritised findings (P0–P3), functional readiness matrix, data-integrity & security summary, test evidence |
 | [module-catalogue.md](module-catalogue.md) | Every module: purpose, users, dependencies, implementation status |
 | [architecture-assessment.md](architecture-assessment.md) | Object-oriented design & architecture review (backend + frontend), problems, prioritised refactor recommendations |
+| [duplication-register.md](duplication-register.md) | Duplicate/overlapping functionality audit — evidence-based register, intentional-vs-redundant classification, consolidation grouping |
 | [demo-script.md](demo-script.md) | 15–20 min stakeholder walkthrough, decisions needed, post-review roadmap |
 
 ## Existing documentation this pack builds on
