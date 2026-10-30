@@ -25,6 +25,7 @@ repository rather than duplicating it, and distinguishes clearly between what wa
 | [architecture-assessment.md](architecture-assessment.md) | Object-oriented design & architecture review (backend + frontend), problems, prioritised refactor recommendations |
 | [duplication-register.md](duplication-register.md) | Duplicate/overlapping functionality audit — evidence-based register, intentional-vs-redundant classification, consolidation grouping |
 | [demo-script.md](demo-script.md) | 15–20 min stakeholder walkthrough, decisions needed, post-review roadmap |
+| [acceptance-testing/](acceptance-testing/) | Acceptance test report, role-access matrix, workflow results, live/training verification, demo-readiness, stakeholder decisions, remediation roadmap |
 
 ## Existing documentation this pack builds on
 
