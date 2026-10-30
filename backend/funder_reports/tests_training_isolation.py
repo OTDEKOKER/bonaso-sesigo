@@ -9,12 +9,13 @@ approved path — so training data cannot leak into a live funder deliverable.
 Reuses the existing funder-report factory (`ReportBase`) and period.
 """
 from funder_reports.generation import generate_figure
+from funder_reports.models import Dimension
 from funder_reports.tests import ReportBase, PS, PE
 from aggregates.models import Aggregate, AggregateFact
 
 
 class FunderReportTrainingIsolationTests(ReportBase):
-    def _training_leaf(self, org, value, statusv="approved"):
+    def _training_leaf(self, org, value, statusv="approved", secondary="All", band="Total"):
         """A fact flagged is_training=True that otherwise matches the LIVE scope.
 
         This is the exact contamination the generation `is_training=False` filter
@@ -29,8 +30,8 @@ class FunderReportTrainingIsolationTests(ReportBase):
         return AggregateFact.objects.create(
             aggregate=agg, indicator=self.ind_reach, canonical_indicator=self.ind_reach,
             project=self.project, organization=org, period_start=PS, period_end=PE,
-            status=statusv, is_training=True, primary="All", secondary="All",
-            band="Total", value=value,
+            status=statusv, is_training=True, primary="All", secondary=secondary,
+            band=band, value=value,
         )
 
     def test_live_total_excludes_training_fact(self):
@@ -67,3 +68,14 @@ class FunderReportTrainingIsolationTests(ReportBase):
         withnoise = generate_figure(self._figure(figure_number="B2"),
                                     project=self.project, period_start=PS, period_end=PE)
         self.assertEqual(withnoise["totals"]["total"], baseline["totals"]["total"])
+
+    def test_training_excluded_from_sex_disaggregation(self):
+        # A SEX-disaggregated figure must not pick up a training leaf, even one
+        # carrying a real sex value — exclusion happens before disaggregation.
+        self._fact(self.org_a, 60, secondary="Male")
+        self._fact(self.org_a, 40, secondary="Female")
+        self._training_leaf(self.org_a, 7777, secondary="Male")
+        fig = self._figure(figure_number="SX", grouping_dimension=Dimension.SEX)
+        out = generate_figure(fig, project=self.project, period_start=PS, period_end=PE)
+        self.assertEqual(out["totals"]["total"], 100,
+                         "training Male leaf (7777) must be excluded from the sex breakdown")

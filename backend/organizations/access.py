@@ -203,7 +203,40 @@ def should_include_training(request) -> bool:
     if token_mode(request) == "training":
         return False
     param = str(request.query_params.get("include_training") or "").strip().lower()
-    return param in {"1", "true", "yes", "y"} and user_can_include_training(request.user)
+    allowed = param in {"1", "true", "yes", "y"} and user_can_include_training(request.user)
+    if allowed:
+        _audit_include_training(request)
+    return allowed
+
+
+def _audit_include_training(request) -> None:
+    """Observability: record that an admin crossed the live/training boundary to
+    read BOTH environments (the ``include_training`` read exception).
+
+    Deduped to one entry per request (``should_include_training`` is called many
+    times per request, once per filtered queryset), never fatal, and carries no
+    beneficiary PII — only actor, timestamp (from the audit row), path and scope.
+    Does not change the authorization decision.
+    """
+    if getattr(request, "_include_training_audited", False):
+        return
+    try:
+        setattr(request, "_include_training_audited", True)
+        from audit.recording import record_audit_event
+
+        record_audit_event(
+            action="environment_override",
+            request=request,
+            object_type="analytics",
+            description="Admin used include_training to read across live+training.",
+            metadata={
+                "exception": "include_training",
+                "path": str(getattr(request, "path", "") or ""),
+                "query": str(getattr(request, "META", {}).get("QUERY_STRING", "") or ""),
+            },
+        )
+    except Exception:  # auditing must never break the read path
+        pass
 
 
 def is_training_only_request(request) -> bool:
