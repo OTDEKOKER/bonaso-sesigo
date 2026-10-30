@@ -1,3 +1,23 @@
+# Sesigo Data Portal
+
+## Architecture (read first)
+
+**Sesigo Data Portal has two official operating modes: Live Mode and Training Mode.
+Training Mode is integrated into the main application (the `/training/*` routes) and is NOT a
+separate production deployment. Legacy standalone Training or Demo configurations must not be
+treated as active official environments.** "Demo" is not a mode — it is the label for the
+synthetic practice data shown inside Training Mode (and the name of the stakeholder
+demonstration event).
+
+- **Authoritative live deployment:** `frontend/compose.server.yaml` (frontend `:13000`,
+  backend `:18000`, PostgreSQL, nginx `sesigo.org.bw`).
+- **Training Mode:** same deployment, `/training/*` routes, isolated by the tamper-proof JWT
+  `mode` claim + `is_training` flags (training data never enters live reporting).
+- **Full details:** [docs/architecture/SESIGO_ENVIRONMENT_ARCHITECTURE.md](docs/architecture/SESIGO_ENVIRONMENT_ARCHITECTURE.md).
+
+> The developer run below (ports 3000/8000 via `start.sh`) is for **local development only**
+> and is not the production topology.
+
 # Running the Project
 
 From the root of the project, make the script executable (only needed once):
