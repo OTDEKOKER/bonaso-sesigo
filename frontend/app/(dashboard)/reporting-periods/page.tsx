@@ -14,6 +14,9 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle,
+} from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Progress } from "@/components/ui/progress";
@@ -23,6 +26,7 @@ import {
 import {
   Table, TableBody, TableCell, TableHead, TableHeader, TableRow,
 } from "@/components/ui/table";
+import { Textarea } from "@/components/ui/textarea";
 import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/lib/contexts/auth-context";
 import { projectsService } from "@/lib/api";
@@ -44,6 +48,22 @@ function currentFiscalStartYear(): number {
   return now.getMonth() + 1 >= 4 ? now.getFullYear() : now.getFullYear() - 1;
 }
 
+// <input type="datetime-local"> <-> API ISO helpers. The backend stores aware
+// (UTC) ISO datetimes; the picker works in the browser's local timezone, so we
+// convert on the way in and out. An empty input clears the field (null).
+function toLocalInput(iso: string | null | undefined): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+function fromLocalInput(v: string): string | null {
+  if (!v) return null;
+  const d = new Date(v);
+  return Number.isNaN(d.getTime()) ? null : d.toISOString();
+}
+
 export default function ReportingPeriodsPage() {
   const { user } = useAuth();
   const { toast } = useToast();
@@ -59,6 +79,14 @@ export default function ReportingPeriodsPage() {
   const [newFy, setNewFy] = useState<string>(String(currentFiscalStartYear()));
   const [newQuarter, setNewQuarter] = useState<string>("1");
   const [creating, setCreating] = useState(false);
+
+  // Edit-window dialog
+  const [editing, setEditing] = useState<ReportingPeriod | null>(null);
+  const [editForm, setEditForm] = useState({
+    submission_opens: "", submission_closes: "",
+    late_reporting_opens: "", late_reporting_closes: "", notes: "",
+  });
+  const [savingEdit, setSavingEdit] = useState(false);
 
   useEffect(() => {
     projectsService.list({ status: "active" })
@@ -113,6 +141,38 @@ export default function ReportingPeriodsPage() {
       setCreating(false);
     }
   }, [projectId, newFy, newQuarter, toast, loadPeriods]);
+
+  const openEdit = useCallback((p: ReportingPeriod) => {
+    setEditing(p);
+    setEditForm({
+      submission_opens: toLocalInput(p.submission_opens),
+      submission_closes: toLocalInput(p.submission_closes),
+      late_reporting_opens: toLocalInput(p.late_reporting_opens),
+      late_reporting_closes: toLocalInput(p.late_reporting_closes),
+      notes: p.notes ?? "",
+    });
+  }, []);
+
+  const handleSaveEdit = useCallback(async () => {
+    if (!editing) return;
+    setSavingEdit(true);
+    try {
+      await reportingPeriodsService.update(editing.id, {
+        submission_opens: fromLocalInput(editForm.submission_opens),
+        submission_closes: fromLocalInput(editForm.submission_closes),
+        late_reporting_opens: fromLocalInput(editForm.late_reporting_opens),
+        late_reporting_closes: fromLocalInput(editForm.late_reporting_closes),
+        notes: editForm.notes,
+      });
+      toast({ title: "Reporting period updated" });
+      setEditing(null);
+      await loadPeriods(projectId);
+    } catch (e) {
+      toast({ title: "Update failed", description: e instanceof Error ? e.message : undefined, variant: "destructive" });
+    } finally {
+      setSavingEdit(false);
+    }
+  }, [editing, editForm, toast, loadPeriods, projectId]);
 
   const totals = useMemo(() => {
     const values = Object.values(progress);
@@ -241,6 +301,9 @@ export default function ReportingPeriodsPage() {
                         )}
                       </TableCell>
                       <TableCell className="space-x-1 text-right">
+                        <Button size="sm" variant="ghost" onClick={() => openEdit(p)}>
+                          Edit
+                        </Button>
                         {(p.status === "draft" || p.status === "scheduled" || p.status === "closed") && (
                           <Button size="sm" variant="default"
                             onClick={() => runAction("Reporting opened", () => reportingPeriodsService.open(p.id, {}))}>
@@ -306,6 +369,57 @@ export default function ReportingPeriodsPage() {
           )}
         </CardContent>
       </Card>
+
+      <Dialog open={!!editing} onOpenChange={(o) => { if (!o) setEditing(null); }}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>Edit {editing?.quarter_label ?? `Q${editing?.quarter} FY${editing?.fiscal_year}`}</DialogTitle>
+            <DialogDescription>
+              Times are in your local timezone. Coverage dates and status aren&apos;t edited here —
+              use the lifecycle buttons to change status. The quarter-completion rule still applies
+              unless early reporting is enabled.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3">
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-1">
+                <Label htmlFor="rp-sub-opens">Submission opens</Label>
+                <Input id="rp-sub-opens" type="datetime-local" value={editForm.submission_opens}
+                  onChange={(e) => setEditForm((f) => ({ ...f, submission_opens: e.target.value }))} />
+              </div>
+              <div className="space-y-1">
+                <Label htmlFor="rp-sub-closes">Submission closes</Label>
+                <Input id="rp-sub-closes" type="datetime-local" value={editForm.submission_closes}
+                  onChange={(e) => setEditForm((f) => ({ ...f, submission_closes: e.target.value }))} />
+              </div>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-1">
+                <Label htmlFor="rp-late-opens">Late opens</Label>
+                <Input id="rp-late-opens" type="datetime-local" value={editForm.late_reporting_opens}
+                  onChange={(e) => setEditForm((f) => ({ ...f, late_reporting_opens: e.target.value }))} />
+              </div>
+              <div className="space-y-1">
+                <Label htmlFor="rp-late-closes">Late closes</Label>
+                <Input id="rp-late-closes" type="datetime-local" value={editForm.late_reporting_closes}
+                  onChange={(e) => setEditForm((f) => ({ ...f, late_reporting_closes: e.target.value }))} />
+              </div>
+            </div>
+            <p className="text-xs text-muted-foreground">
+              Late dates apply only when late reporting is enabled. Leave a field blank to clear it.
+            </p>
+            <div className="space-y-1">
+              <Label htmlFor="rp-notes">Notes</Label>
+              <Textarea id="rp-notes" rows={3} value={editForm.notes}
+                onChange={(e) => setEditForm((f) => ({ ...f, notes: e.target.value }))} />
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setEditing(null)} disabled={savingEdit}>Cancel</Button>
+            <Button onClick={handleSaveEdit} disabled={savingEdit}>{savingEdit ? "Saving…" : "Save changes"}</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
