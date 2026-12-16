@@ -124,6 +124,7 @@ class ReportingPeriodSerializer(serializers.ModelSerializer):
             'coverage_start', 'coverage_end', 'earliest_open_date',
             'submission_opens', 'submission_closes', 'status',
             'allow_late_reporting', 'late_reporting_opens', 'late_reporting_closes',
+            'allow_early_reporting',
             'notes', 'created_by', 'created_by_name', 'created_at', 'updated_at',
         ]
         read_only_fields = [
@@ -155,4 +156,5 @@ class ReportingPeriodSerializer(serializers.ModelSerializer):
             'allow_late_reporting': self.instance.allow_late_reporting,
             'late_reporting_opens': self.instance.late_reporting_opens,
             'late_reporting_closes': self.instance.late_reporting_closes,
+            'allow_early_reporting': self.instance.allow_early_reporting,
         }

@@ -35,6 +35,7 @@ export interface ReportingPeriod {
   allow_late_reporting: boolean;
   late_reporting_opens: string | null;
   late_reporting_closes: string | null;
+  allow_early_reporting: boolean;
   notes: string;
   created_by?: number | null;
   created_by_name?: string;
@@ -162,6 +163,14 @@ export const reportingPeriodsService = {
   },
   async disableLate(id: number, reason?: string): Promise<ReportingPeriod> {
     const { data } = await api.post<ReportingPeriod>(`${BASE}${id}/disable-late/`, { reason });
+    return data;
+  },
+  async enableEarly(id: number, body?: { submission_opens?: string; submission_closes?: string; reason?: string }): Promise<ReportingPeriod> {
+    const { data } = await api.post<ReportingPeriod>(`${BASE}${id}/enable-early/`, body ?? {});
+    return data;
+  },
+  async disableEarly(id: number, reason?: string): Promise<ReportingPeriod> {
+    const { data } = await api.post<ReportingPeriod>(`${BASE}${id}/disable-early/`, { reason });
     return data;
   },
   async duplicate(id: number): Promise<ReportingPeriod> {

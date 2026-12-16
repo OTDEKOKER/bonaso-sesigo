@@ -227,6 +227,7 @@ export default function ReportingPeriodsPage() {
                       <TableCell>
                         <Badge variant={STATUS_VARIANT[p.status]}>{p.status}</Badge>
                         {p.allow_late_reporting && <Badge variant="secondary" className="ml-1">late</Badge>}
+                        {p.allow_early_reporting && <Badge variant="outline" className="ml-1">early</Badge>}
                       </TableCell>
                       <TableCell className="text-sm">
                         {p.submission_opens ? new Date(p.submission_opens).toLocaleDateString() : "—"}
@@ -273,6 +274,17 @@ export default function ReportingPeriodsPage() {
                           <Button size="sm" variant="ghost"
                             onClick={() => runAction("Late reporting enabled", () => reportingPeriodsService.enableLate(p.id, {}))}>
                             Enable late
+                          </Button>
+                        )}
+                        {p.allow_early_reporting ? (
+                          <Button size="sm" variant="ghost"
+                            onClick={() => runAction("Early reporting disabled", () => reportingPeriodsService.disableEarly(p.id))}>
+                            Disable early
+                          </Button>
+                        ) : (
+                          <Button size="sm" variant="ghost"
+                            onClick={() => runAction("Early reporting enabled", () => reportingPeriodsService.enableEarly(p.id))}>
+                            Enable early
                           </Button>
                         )}
                         {p.status !== "archived" && (

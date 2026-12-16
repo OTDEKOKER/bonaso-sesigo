@@ -8,6 +8,8 @@ or override reporting.
 """
 from __future__ import annotations
 
+from datetime import datetime, time
+
 from django.db.models import Q
 from django.utils import timezone
 from rest_framework import status as http_status
@@ -158,6 +160,54 @@ class ReportingPeriodViewSet(viewsets.ModelViewSet):
         period.save(update_fields=['allow_late_reporting', 'updated_at'])
         self._audit(period, 'late_reporting_disabled',
                     f'Disabled late reporting for {period.quarter_label}.',
+                    reason=_reason(request))
+        return Response(self.get_serializer(period).data)
+
+    @action(detail=True, methods=['post'], url_path='enable-early')
+    def enable_early(self, request, pk=None):
+        """Accept reporting for this quarter BEFORE it fully elapses — an explicit,
+        audited admin override of the quarter-completion floor.
+
+        Enabling early also makes the window live immediately: the period is set
+        Open and ``submission_opens`` is brought to the start of today when it is
+        unset or still in the future (otherwise assigned orgs would see a
+        Scheduled window). ``submission_opens`` / ``submission_closes`` may be
+        supplied explicitly to set a precise early window."""
+        period = self.get_object()
+        period.allow_early_reporting = True
+        if period.status != ReportingPeriod.STATUS_OPEN:
+            period.status = ReportingPeriod.STATUS_OPEN
+        opens = request.data.get('submission_opens')
+        closes = request.data.get('submission_closes')
+        if opens not in (None, ''):
+            period.submission_opens = opens
+        elif period.submission_opens is None or (
+            timezone.localdate(period.submission_opens) > timezone.localdate()
+        ):
+            # Default: open from the start of today so reporting is live now.
+            period.submission_opens = timezone.make_aware(
+                datetime.combine(timezone.localdate(), time.min),
+                timezone.get_current_timezone(),
+            )
+        if closes not in (None, ''):
+            period.submission_closes = closes
+        self._full_clean_or_400(period)
+        period.save()
+        self._audit(period, 'reporting_window_override',
+                    f'Enabled EARLY reporting for {period.quarter_label} — reporting '
+                    f'opened before the quarter fully elapsed.',
+                    reason=_reason(request))
+        return Response(self.get_serializer(period).data)
+
+    @action(detail=True, methods=['post'], url_path='disable-early')
+    def disable_early(self, request, pk=None):
+        """Revoke the early-reporting override. The quarter-completion floor
+        re-applies immediately, so a quarter still in progress closes again."""
+        period = self.get_object()
+        period.allow_early_reporting = False
+        period.save(update_fields=['allow_early_reporting', 'updated_at'])
+        self._audit(period, 'reporting_period_updated',
+                    f'Disabled early reporting for {period.quarter_label}.',
                     reason=_reason(request))
         return Response(self.get_serializer(period).data)
 

@@ -155,6 +155,33 @@ class WindowEvaluationTests(ReportingBase):
         self.assertEqual(d.state, rc.STATE_NOT_ELAPSED)
         self.assertEqual(d.period_id, p.id)
 
+    def test_early_reporting_flag_opens_quarter_before_it_elapses(self):
+        # allow_early_reporting exempts the floor: an open window on a not-yet-
+        # elapsed quarter becomes submittable.
+        now = timezone.now()
+        p = self._period(
+            status_value=ReportingPeriod.STATUS_OPEN, fy=FUTURE_FY, quarter=FUTURE_Q,
+            allow_early_reporting=True,
+            submission_opens=now - timedelta(days=1),
+            submission_closes=now + timedelta(days=30),
+        )
+        d = rc.evaluate_window(self.project, FUTURE_START, FUTURE_END, now=now)
+        self.assertTrue(d.can_submit)
+        self.assertEqual(d.state, rc.STATE_OPEN)
+        self.assertEqual(d.period_id, p.id)
+
+    def test_early_reporting_flag_still_honours_announced_window(self):
+        # The flag only lifts the floor — the announced window still governs, so
+        # before submission_opens the period is Scheduled, not Open.
+        now = timezone.now()
+        self._period(
+            status_value=ReportingPeriod.STATUS_OPEN, fy=FUTURE_FY, quarter=FUTURE_Q,
+            allow_early_reporting=True, submission_opens=now + timedelta(days=2),
+        )
+        d = rc.evaluate_window(self.project, FUTURE_START, FUTURE_END, now=now)
+        self.assertFalse(d.can_submit)
+        self.assertEqual(d.state, rc.STATE_SCHEDULED)
+
 
 # ── Model invariants ─────────────────────────────────────────────────────────
 class ReportingPeriodModelTests(ReportingBase):
@@ -167,6 +194,19 @@ class ReportingPeriodModelTests(ReportingBase):
         from django.db import IntegrityError
         with self.assertRaises(IntegrityError):
             self._period(status_value=ReportingPeriod.STATUS_OPEN)
+
+    def test_early_reporting_exempts_quarter_completion_floor_in_clean(self):
+        from django.core.exceptions import ValidationError as DjangoValidationError
+        p = ReportingPeriod(
+            project=self.project, fiscal_year=FUTURE_FY, quarter=FUTURE_Q,
+            status=ReportingPeriod.STATUS_OPEN, allow_early_reporting=True,
+            submission_opens=timezone.now(),
+        )
+        p.clean()  # must NOT raise — the flag lifts the floor
+        # Without the flag the same early window is rejected.
+        p.allow_early_reporting = False
+        with self.assertRaises(DjangoValidationError):
+            p.clean()
 
     def test_cannot_open_before_quarter_elapses_via_clean(self):
         from django.core.exceptions import ValidationError as DjangoValidationError
@@ -294,6 +334,31 @@ class AdminLifecycleTests(ReportingBase):
         resp = self.client.post(f"/api/aggregates/reporting-periods/{p.id}/disable-late/", {}, format="json")
         self.assertFalse(resp.data["allow_late_reporting"])
         self.assertTrue(AuditEvent.objects.filter(action="late_reporting_disabled").exists())
+
+    def test_enable_and_disable_early(self):
+        # A future (not-yet-elapsed) quarter: enabling early opens it now and
+        # makes it submittable; disabling re-applies the floor.
+        p = self._period(status_value=ReportingPeriod.STATUS_DRAFT,
+                         fy=FUTURE_FY, quarter=FUTURE_Q)
+        resp = self.client.post(
+            f"/api/aggregates/reporting-periods/{p.id}/enable-early/",
+            {"reason": "funder requested early submission"}, format="json")
+        self.assertEqual(resp.status_code, status.HTTP_200_OK, resp.data)
+        self.assertTrue(resp.data["allow_early_reporting"])
+        self.assertEqual(resp.data["status"], "open")
+        self.assertIsNotNone(resp.data["submission_opens"])
+        self.assertTrue(AuditEvent.objects.filter(action="reporting_window_override").exists())
+        # The write-path gate now permits submission for this future quarter.
+        d = rc.evaluate_window(self.project, FUTURE_START, FUTURE_END)
+        self.assertTrue(d.can_submit)
+        self.assertEqual(d.state, rc.STATE_OPEN)
+
+        resp = self.client.post(
+            f"/api/aggregates/reporting-periods/{p.id}/disable-early/", {}, format="json")
+        self.assertFalse(resp.data["allow_early_reporting"])
+        d = rc.evaluate_window(self.project, FUTURE_START, FUTURE_END)
+        self.assertFalse(d.can_submit)
+        self.assertEqual(d.state, rc.STATE_NOT_ELAPSED)
 
     def test_duplicate_creates_next_quarter(self):
         p = self._period(status_value=ReportingPeriod.STATUS_CLOSED)

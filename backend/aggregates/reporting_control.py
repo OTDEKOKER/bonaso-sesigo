@@ -95,7 +95,7 @@ def get_reporting_period(project, period_start, period_end):
             'id', 'status', 'quarter', 'fiscal_year',
             'submission_opens', 'submission_closes',
             'allow_late_reporting', 'late_reporting_opens', 'late_reporting_closes',
-            'coverage_end',
+            'allow_early_reporting', 'coverage_end',
         )
         .first()
     )
@@ -139,8 +139,11 @@ def evaluate_window(project, period_start, period_end, *, now=None) -> WindowDec
 
     # The floor still applies even when a period is configured — an admin must
     # never open a quarter before it elapses (model.clean enforces this too, but
-    # we defend in depth here for data that predates the validation).
-    if not elapsed:
+    # we defend in depth here for data that predates the validation). The single
+    # exception is a period explicitly flagged ``allow_early_reporting``: an
+    # audited admin decision to accept reporting on a quarter still in progress,
+    # which then falls through to the normal status/window evaluation below.
+    if not elapsed and not getattr(period, 'allow_early_reporting', False):
         return WindowDecision(
             can_submit=False, state=STATE_NOT_ELAPSED,
             message=rw.reporting_not_yet_eligible_message(period_start, period_end),

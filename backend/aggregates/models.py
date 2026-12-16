@@ -263,6 +263,13 @@ class ReportingPeriod(models.Model):
     late_reporting_opens = models.DateTimeField(null=True, blank=True)
     late_reporting_closes = models.DateTimeField(null=True, blank=True)
 
+    # When True this project+quarter may be reported BEFORE it fully elapses.
+    # The quarter-completion floor is the default for every period; this is an
+    # explicit, audited, per-period admin decision to accept early reporting. It
+    # is honoured by ``reporting_control.evaluate_window`` (which otherwise blocks
+    # a not-yet-elapsed quarter) and exempted from the floor check in ``clean()``.
+    allow_early_reporting = models.BooleanField(default=False)
+
     notes = models.TextField(blank=True, default='')
 
     created_by = models.ForeignKey(
@@ -368,8 +375,14 @@ class ReportingPeriod(models.Model):
                 {'submission_closes': 'Submission close must be after submission open.'}
             )
 
-        # Quarter-completion rule: the window may not open before the quarter ends.
-        if opens is not None and timezone.localdate(opens) < earliest:
+        # Quarter-completion rule: the window may not open before the quarter
+        # ends — UNLESS this period is explicitly flagged for early reporting, an
+        # audited admin override that intentionally opens a quarter in progress.
+        if (
+            not self.allow_early_reporting
+            and opens is not None
+            and timezone.localdate(opens) < earliest
+        ):
             raise ValidationError({
                 'submission_opens': (
                     f'Q{self.quarter} reporting cannot open before the quarter has '
