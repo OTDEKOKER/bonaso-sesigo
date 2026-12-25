@@ -212,6 +212,18 @@
   }
 }
 
+/* Phase 1 type scale — the only text styles pages should use. Body is 15/22
+   (set on <body>); figures use tabular numerals. */
+@layer components {
+  .text-page-title { font-size: 26px; line-height: 32px; font-weight: 600; }
+  .text-section-title { font-size: 18px; line-height: 26px; font-weight: 600; }
+  .text-label { font-size: 13px; line-height: 18px; }
+  .text-key-figure {
+    font-size: 28px; line-height: 34px; font-weight: 600;
+    font-variant-numeric: tabular-nums;
+  }
+}
+
 /* Workbook Layout editor: briefly flash a row when the user jumps to a
    duplicate-indicator occurrence from the warning banner. */
 @keyframes wb-row-flash {
