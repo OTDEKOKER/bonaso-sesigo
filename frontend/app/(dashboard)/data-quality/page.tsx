@@ -209,15 +209,38 @@ export default function DataQualityPage() {
     if (!pendingGroup) return;
     setUnflagging(true);
     try {
-      await Promise.all(
+      // Verify each record independently so one failure (e.g. a record you
+      // submitted, or one no longer flagged) does not hide the successes:
+      // report partial results instead of a single general error.
+      const results = await Promise.allSettled(
         pendingGroup.aggregates.map((agg) =>
           aggregatesService.unflag(Number(agg.id), unflagNotes)
         )
       );
-      toast({
-        title: "Records verified",
-        description: `${pendingGroup.aggregates.length} aggregates for ${pendingGroup.orgName} marked as approved.`,
-      });
+      const succeeded = results.filter((r) => r.status === "fulfilled").length;
+      const failed = results.length - succeeded;
+      if (failed === 0) {
+        toast({
+          title: "Records verified",
+          description: `${succeeded} aggregate(s) for ${pendingGroup.orgName} marked as approved.`,
+        });
+      } else {
+        const firstError = results.find((r) => r.status === "rejected") as
+          | PromiseRejectedResult
+          | undefined;
+        const reason =
+          firstError && firstError.reason instanceof Error
+            ? firstError.reason.message
+            : "Some records could not be verified.";
+        toast({
+          title: succeeded > 0 ? "Partially completed" : "Could not verify records",
+          description:
+            succeeded > 0
+              ? `${succeeded} approved, ${failed} could not be verified. ${reason}`
+              : reason,
+          variant: "destructive",
+        });
+      }
       setPendingGroup(null);
       setUnflagNotes("");
       mutate();

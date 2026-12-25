@@ -35,7 +35,7 @@ def _canonicalize_aggregate_labels(sender, instance, **kwargs):
 
 
 @receiver(post_save, sender=Aggregate, dispatch_uid="aggregates_sync_facts")
-def _sync_aggregate_facts(sender, instance, **kwargs):
+def _sync_aggregate_facts(sender, instance, created=False, update_fields=None, **kwargs):
     from .facts import sync_facts_for_aggregate
 
     def _run():
@@ -45,9 +45,19 @@ def _sync_aggregate_facts(sender, instance, **kwargs):
             logger.exception("AggregateFact sync failed for aggregate %s", instance.pk)
 
     # Run after the surrounding transaction commits so facts reflect the
-    # persisted row (and we don't sync a row that may roll back).
+    # persisted row (and we don't sync a row that may roll back). The derived
+    # fact projection must be rebuilt on EVERY save (including status-only saves).
     transaction.on_commit(_run)
-    transaction.on_commit(lambda: _sync_coherence_flag(instance))
+
+    # Problem C — do NOT let a status-only save (approve / unflag / affirm:
+    # ``update_fields`` was given and did not include ``value``) re-raise, on
+    # commit, a consistency flag that the approval just resolved. A value-
+    # affecting save (a create, a full save that did not restrict update_fields,
+    # or one that included ``value``) still runs the coherence check so a real
+    # incoherent figure is still flagged.
+    value_untouched = update_fields is not None and "value" not in set(update_fields)
+    if not value_untouched:
+        transaction.on_commit(lambda: _sync_coherence_flag(instance))
 
 
 def _sync_coherence_flag(instance):

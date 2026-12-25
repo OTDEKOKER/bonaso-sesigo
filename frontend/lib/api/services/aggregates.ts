@@ -147,6 +147,8 @@ export interface AggregateReviewRequest {
 export interface BulkApproveResponse {
   approved: number;
   skipped: number;
+  /** How many of the caller's OWN records bulk approval skipped (Problem B). */
+  self_approval_skipped?: number;
   results: Aggregate[];
 }
 
@@ -478,8 +480,11 @@ export const aggregatesService = {
     return data;
   },
 
-  async bulkUnflag(ids: number[], notes?: string): Promise<{ unflagged: number; skipped: number }> {
-    const { data } = await api.post<{ unflagged: number; skipped: number }>(
+  async bulkUnflag(
+    ids: number[],
+    notes?: string,
+  ): Promise<{ unflagged: number; skipped: number; self_approval_skipped?: number }> {
+    const { data } = await api.post<{ unflagged: number; skipped: number; self_approval_skipped?: number }>(
       '/aggregates/bulk_unflag/', { ids, notes: notes || '' }, { timeoutMs: 120_000 },
     );
     return data;

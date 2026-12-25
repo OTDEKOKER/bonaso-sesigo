@@ -657,12 +657,18 @@ export function useAggregateReviewActions(args: AggregateReviewActionsArgs) {
         const result = await aggregatesService.bulkApprove(ids);
         await mutate();
         void mutateQueue?.();
+        const approvedParts = [`${result.approved} aggregate(s) approved`];
+        if (result.skipped > 0) {
+          approvedParts.push(`${result.skipped} skipped (not ready for bulk approval)`);
+        }
+        if (result.self_approval_skipped && result.self_approval_skipped > 0) {
+          approvedParts.push(
+            `${result.self_approval_skipped} skipped because you submitted or last changed them — another Manager or an admin must approve those`,
+          );
+        }
         toast({
           title: "Aggregates approved",
-          description:
-            result.skipped > 0
-              ? `${result.approved} aggregate(s) approved. ${result.skipped} skipped because they were not ready for bulk approval.`
-              : `${result.approved} aggregate(s) approved successfully.`,
+          description: `${approvedParts.join(". ")}.`,
         });
       } catch (error) {
         console.error("Failed to bulk approve aggregates", error);

@@ -765,7 +765,7 @@ class AggregateViewSet(IdempotentMutationMixin, viewsets.ModelViewSet):
         if should_sync:
             sync_project_indicator_total(project_id, indicator_id)
 
-    def _mark_review_state(self, aggregate, status_value, *, detail=None):
+    def _mark_review_state(self, aggregate, status_value, *, detail=None, audit_extra=None):
         user = self.request.user
         # Officers may review, flag and reject within their org scope; only the
         # final "approved" sign-off is reserved for M&E Managers / admins.
@@ -818,7 +818,7 @@ class AggregateViewSet(IdempotentMutationMixin, viewsets.ModelViewSet):
             organization=aggregate.organization,
             project=aggregate.project,
             description=f'Aggregate {aggregate.id} {status_value} (was {previous_status}).',
-            metadata={'previous_status': previous_status, 'new_status': status_value},
+            metadata={'previous_status': previous_status, 'new_status': status_value, **(audit_extra or {})},
         )
         if previous_status == 'approved' or status_value == 'approved':
             sync_project_indicator_total(aggregate.project_id, aggregate.indicator_id)
@@ -2661,15 +2661,38 @@ class AggregateViewSet(IdempotentMutationMixin, viewsets.ModelViewSet):
         aggregate = self.get_object()
         return Response(AggregateSerializer(self._mark_review_state(aggregate, 'reviewed')).data)
 
+    def _enforce_not_self_approver(self, aggregate):
+        """Problem B: a Manager may not approve data they submitted OR last
+        changed in value. Admins / superusers may, and the approval audit event
+        is tagged ``self_approved=True``. Returns the audit-metadata extra to
+        merge (``{'self_approved': True}`` or ``None``); raises 403 otherwise."""
+        from .approval import SELF_APPROVE_MESSAGE, submitter_ids_for
+        user = self.request.user
+        submitters = submitter_ids_for([aggregate.id]).get(aggregate.id, set())
+        if user.id in submitters:
+            if is_organization_admin(user):
+                return {'self_approved': True}
+            raise PermissionDenied(SELF_APPROVE_MESSAGE)
+        return None
+
     @action(detail=True, methods=['post'])
     def approve(self, request, pk=None):
         """Approve an aggregate so it appears in the main aggregate view."""
         aggregate = self.get_object()
-        return Response(AggregateSerializer(self._mark_review_state(aggregate, 'approved')).data)
+        audit_extra = self._enforce_not_self_approver(aggregate)
+        return Response(AggregateSerializer(
+            self._mark_review_state(aggregate, 'approved', audit_extra=audit_extra)
+        ).data)
 
     @action(detail=False, methods=['post'])
     def bulk_approve(self, request):
-        """Approve multiple queued aggregates at once."""
+        """Approve multiple queued aggregates at once.
+
+        Problem B: a Manager may not approve records they submitted or last
+        changed — those are skipped and counted in ``self_approval_skipped``
+        (admins / superusers may self-approve). Problem C: open / in-progress
+        flags on the approved records are resolved here, because the bulk
+        ``.update()`` bypasses the per-save signal that otherwise would."""
         if not can_approve_aggregates(request.user):
             return Response({'error': 'admin or manager access required'}, status=status.HTTP_403_FORBIDDEN)
 
@@ -2687,8 +2710,14 @@ class AggregateViewSet(IdempotentMutationMixin, viewsets.ModelViewSet):
         if not aggregate_ids:
             return Response({'error': 'ids list required'}, status=status.HTTP_400_BAD_REQUEST)
 
+        from .approval import submitter_ids_for
+        is_admin = is_organization_admin(request.user)
+
         approved_count = 0
         skipped = 0
+        self_skipped_ids = set()
+        found_ids = set()
+        submitters = {}
         affected_pairs = set()
         reviewed_at = timezone.now()
         with transaction.atomic():
@@ -2696,24 +2725,24 @@ class AggregateViewSet(IdempotentMutationMixin, viewsets.ModelViewSet):
                 self.get_queryset().filter(
                     id__in=aggregate_ids,
                     status__in=['pending', 'reviewed'],
-                ).values(
-                    'id',
-                    'project_id',
-                    'indicator_id',
-                    'created_by_id',
-                    'organization_id',
-                    'organization__name',
-                    'indicator__code',
-                    'indicator__name',
-                    'period_start',
-                    'period_end',
-                )
+                ).values(*self._BULK_ROW_FIELDS)
             )
-
-            found_ids = {row['id'] for row in aggregate_rows}
+            candidate_ids = {row['id'] for row in aggregate_rows}
+            # Lock the base rows (no select_related joins → safe on PostgreSQL
+            # nullable FKs) before mutating, so concurrent approvals serialise.
+            if candidate_ids:
+                list(Aggregate.objects.select_for_update()
+                     .filter(id__in=candidate_ids).values_list('id', flat=True))
+            submitters = submitter_ids_for(candidate_ids) if candidate_ids else {}
+            if not is_admin:
+                self_skipped_ids = {
+                    i for i in candidate_ids
+                    if request.user.id in submitters.get(i, set())
+                }
+            found_ids = candidate_ids - self_skipped_ids
             affected_pairs = {
                 (row['project_id'], row['indicator_id'])
-                for row in aggregate_rows
+                for row in aggregate_rows if row['id'] in found_ids
             }
 
             if found_ids:
@@ -2726,11 +2755,20 @@ class AggregateViewSet(IdempotentMutationMixin, viewsets.ModelViewSet):
                 # A bulk .update() bypasses the post_save fact-sync signal, so the
                 # flattened AggregateFact projection would keep the old status and
                 # stay invisible to approved-only reads (dashboards, funder reports).
-                # Only status changes here (values are untouched), so sync the
-                # projection status in the same transaction.
                 AggregateFact.objects.filter(aggregate_id__in=found_ids).update(status='approved')
+                # Problem C: resolve any open / in-progress flag on an approved
+                # row (the per-save hook that normally does this is bypassed by
+                # the bulk .update()).
+                Flag.objects.filter(
+                    content_type='aggregate', object_id__in=found_ids,
+                    status__in=['open', 'in_progress'],
+                ).update(
+                    status='resolved',
+                    resolution_notes='Resolved on approval of the record.',
+                    resolved_at=reviewed_at, resolved_by_id=request.user.id,
+                )
 
-            skipped = len(set(aggregate_ids) - found_ids)
+            skipped = len(set(aggregate_ids) - candidate_ids)
 
         for project_id, indicator_id in affected_pairs:
             sync_project_indicator_total(project_id, indicator_id)
@@ -2738,20 +2776,25 @@ class AggregateViewSet(IdempotentMutationMixin, viewsets.ModelViewSet):
         for row in aggregate_rows:
             if row['id'] not in found_ids:
                 continue
+            metadata = {
+                'organization_id': row.get('organization_id'),
+                'project_id': row.get('project_id'),
+                'bulk': True,
+            }
+            if is_admin and request.user.id in submitters.get(row['id'], set()):
+                metadata['self_approved'] = True
             record_audit_event(
                 action='approve',
                 request=request,
                 object_type='aggregate',
                 object_id=row['id'],
                 description=f"Aggregate {row['id']} approved (bulk).",
-                metadata={
-                    'organization_id': row.get('organization_id'),
-                    'project_id': row.get('project_id'),
-                    'bulk': True,
-                },
+                metadata=metadata,
             )
 
         for row in aggregate_rows:
+            if row['id'] not in found_ids:
+                continue
             submitter_id = row.get('created_by_id')
             if not submitter_id or submitter_id == request.user.id:
                 continue
@@ -2779,6 +2822,7 @@ class AggregateViewSet(IdempotentMutationMixin, viewsets.ModelViewSet):
             {
                 'approved': approved_count,
                 'skipped': skipped,
+                'self_approval_skipped': len(self_skipped_ids),
                 'results': [],
             }
         )
@@ -2885,17 +2929,37 @@ class AggregateViewSet(IdempotentMutationMixin, viewsets.ModelViewSet):
         if not aggregate_ids:
             return Response({'error': 'ids list required'}, status=status.HTTP_400_BAD_REQUEST)
 
+        from .approval import submitter_ids_for
+        is_admin = is_organization_admin(request.user)
+
         reviewed_at = timezone.now()
         affected_pairs = set()
+        self_skipped_ids = set()
+        found_ids = set()
+        submitters = {}
+        unflagged_count = 0
         with transaction.atomic():
             rows = list(
                 self.get_queryset().filter(
                     id__in=aggregate_ids, status='flagged',
                 ).values(*self._BULK_ROW_FIELDS)
             )
-            found_ids = {row['id'] for row in rows}
-            affected_pairs = {(row['project_id'], row['indicator_id']) for row in rows}
-            unflagged_count = 0
+            candidate_ids = {row['id'] for row in rows}
+            if candidate_ids:
+                list(Aggregate.objects.select_for_update()
+                     .filter(id__in=candidate_ids).values_list('id', flat=True))
+            submitters = submitter_ids_for(candidate_ids) if candidate_ids else {}
+            # Problem B: a Manager may not restore (approve) their own records.
+            if not is_admin:
+                self_skipped_ids = {
+                    i for i in candidate_ids
+                    if request.user.id in submitters.get(i, set())
+                }
+            found_ids = candidate_ids - self_skipped_ids
+            affected_pairs = {
+                (row['project_id'], row['indicator_id'])
+                for row in rows if row['id'] in found_ids
+            }
             if found_ids:
                 unflagged_count = Aggregate.objects.filter(id__in=found_ids).update(
                     status='approved', copy_paste_verified=True, reviewed_at=reviewed_at,
@@ -2907,22 +2971,26 @@ class AggregateViewSet(IdempotentMutationMixin, viewsets.ModelViewSet):
                     status__in=['open', 'in_progress'],
                 ).update(status='dismissed', resolution_notes=notes,
                          resolved_at=reviewed_at, resolved_by_id=request.user.id)
-            skipped = len(set(aggregate_ids) - found_ids)
+            skipped = len(set(aggregate_ids) - candidate_ids)
 
         for project_id, indicator_id in affected_pairs:
             sync_project_indicator_total(project_id, indicator_id)
         for row in rows:
             if row['id'] not in found_ids:
                 continue
+            metadata = {'organization_id': row.get('organization_id'),
+                        'project_id': row.get('project_id'), 'bulk': True}
+            if is_admin and request.user.id in submitters.get(row['id'], set()):
+                metadata['self_approved'] = True
             record_audit_event(
                 action='unflag', request=request, object_type='aggregate',
                 object_id=row['id'],
                 description=f"Aggregate {row['id']} flags dismissed and restored to approved (bulk).",
-                metadata={'organization_id': row.get('organization_id'),
-                          'project_id': row.get('project_id'), 'bulk': True},
+                metadata=metadata,
             )
         self._notify_bulk_status(rows, found_ids, 'approved')
-        return Response({'unflagged': unflagged_count, 'skipped': skipped})
+        return Response({'unflagged': unflagged_count, 'skipped': skipped,
+                         'self_approval_skipped': len(self_skipped_ids)})
 
     @action(detail=False, methods=['post'])
     def bulk_delete(self, request):
@@ -3054,27 +3122,51 @@ class AggregateViewSet(IdempotentMutationMixin, viewsets.ModelViewSet):
 
     @action(detail=True, methods=['post'])
     def unflag(self, request, pk=None):
-        """Dismiss open data-quality flags on an aggregate and restore it to approved."""
+        """Dismiss data-quality flags on an aggregate.
+
+        Problem A: only a *flagged* record is restored to approved (setting the
+        reviewer + re-syncing the indicator total); an already *approved* record
+        has its standing flags dismissed without changing the status or the
+        original reviewer; any other status (draft/pending/reviewed/rejected) is
+        rejected with 400 and nothing changes."""
+        from .approval import UNFLAG_REJECT, UNFLAG_RESTORE, classify_unflag
         aggregate = self.get_object()
         # Restoring to approved is a sign-off action → Managers / admins only.
         if not can_approve_aggregates(request.user):
             raise PermissionDenied('Only M&E Managers and admins can dismiss flags and restore an aggregate to approved.')
-        notes = str(request.data.get('notes') or '').strip()
-        with transaction.atomic():
-            open_flags = Flag.objects.filter(
-                content_type='aggregate',
-                object_id=aggregate.id,
-                status='open',
+        disposition = classify_unflag(aggregate.status)
+        if disposition == UNFLAG_REJECT:
+            return Response(
+                {'detail': f"Cannot restore a '{aggregate.status}' record. Only a flagged "
+                           "record can be restored to approved; an already-approved record "
+                           "can have its standing flags dismissed."},
+                status=status.HTTP_400_BAD_REQUEST,
             )
-            for flag in open_flags:
-                flag.status = 'dismissed'
-                flag.resolution_notes = notes or 'Verified correct by admin.'
-                flag.resolved_at = timezone.now()
-                flag.resolved_by = request.user
-                flag.save(update_fields=['status', 'resolution_notes', 'resolved_at', 'resolved_by'])
-            aggregate.status = 'approved'
-            aggregate.copy_paste_verified = True
-            aggregate.save(update_fields=['status', 'copy_paste_verified', 'updated_at'])
+        notes = str(request.data.get('notes') or '').strip()
+        audit_extra = None
+        if disposition == UNFLAG_RESTORE:
+            # flagged → approved IS an approval: block Manager self-approval.
+            audit_extra = self._enforce_not_self_approver(aggregate)
+        now = timezone.now()
+        with transaction.atomic():
+            locked = Aggregate.objects.select_for_update().get(pk=aggregate.pk)
+            Flag.objects.filter(
+                content_type='aggregate', object_id=locked.id,
+                status__in=['open', 'in_progress'],
+            ).update(
+                status='dismissed',
+                resolution_notes=notes or 'Verified correct by admin.',
+                resolved_at=now, resolved_by_id=request.user.id,
+            )
+            if disposition == UNFLAG_RESTORE:
+                locked.status = 'approved'
+                locked.copy_paste_verified = True
+                locked.reviewed_at = now
+                locked.reviewed_by = request.user
+                locked.save(update_fields=['status', 'copy_paste_verified',
+                                           'reviewed_at', 'reviewed_by', 'updated_at'])
+        if disposition == UNFLAG_RESTORE:
+            sync_project_indicator_total(locked.project_id, locked.indicator_id)
         record_audit_event(
             action='unflag',
             request=request,
@@ -3082,8 +3174,14 @@ class AggregateViewSet(IdempotentMutationMixin, viewsets.ModelViewSet):
             object_id=aggregate.id,
             organization=aggregate.organization,
             project=aggregate.project,
-            description=f'Aggregate {aggregate.id} flags dismissed and restored to approved.',
+            description=(
+                f'Aggregate {aggregate.id} flags dismissed and restored to approved.'
+                if disposition == UNFLAG_RESTORE
+                else f'Aggregate {aggregate.id} flags dismissed (already approved; status unchanged).'
+            ),
+            metadata={'disposition': disposition, **(audit_extra or {})},
         )
+        aggregate.refresh_from_db()
         return Response(AggregateSerializer(aggregate).data)
 
     @action(detail=True, methods=['post'])
