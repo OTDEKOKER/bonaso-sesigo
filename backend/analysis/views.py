@@ -37,6 +37,7 @@ from projects.scope import (
     filter_queryset_by_assigned_projects,
 )
 from .cache import cached_analytics_response
+from .hiv_message_catalog import HivMessageCatalog
 from .home_actions import build_home_actions
 from .serializers import ReportSerializer, SavedQuerySerializer, ScheduledReportSerializer, CoordinatorTargetSerializer
 from .services.coordinator_rollups import get_coordinator_performance, performance_status as coordinator_performance_status, fiscal_quarter_range, compute_actuals_for_specs
@@ -312,61 +313,16 @@ _HIV_PREVENTION_MESSAGE_TYPE_PALETTE = [
     '#9E480E',
 ]
 
-_EXPLICIT_HIV_MESSAGE_INDICATOR_IDS = {
-    321, 322, 323, 324, 325, 326, 327, 328, 329, 330, 522, 523,
-}
-_HIV_MESSAGE_INDICATOR_CATALOG_CACHE_KEY = 'analysis:dashboard:hiv_message_indicator_catalog:v1'
-_HIV_MESSAGE_INDICATOR_CATALOG_CACHE_TTL_SECONDS = 30 * 60
+# HIV-message indicator ids + catalog cache config moved to
+# analysis.hiv_message_catalog.HivMessageCatalog.
 _ORGANIZATION_ROLLUP_CATALOG_CACHE_KEY = 'analysis:dashboard:organization_rollup_catalog:v1'
 _ORGANIZATION_ROLLUP_CATALOG_CACHE_TTL_SECONDS = 10 * 60
 _MESSAGE_ANALYTICS_RESPONSE_CACHE_TTL_SECONDS = 5 * 60
 
 
-def _is_hiv_prevention_message_indicator(indicator_id, indicator_name, indicator_code):
-    if indicator_id in _EXPLICIT_HIV_MESSAGE_INDICATOR_IDS:
-        return True
-
-    match_text = _normalize_dashboard_text(f'{indicator_code or ""} {indicator_name or ""}')
-    has_messaging_token = (
-        'message' in match_text
-        or 'reached' in match_text
-        or 'sensitized' in match_text
-        or 'sensitised' in match_text
-        or 'engaged' in match_text
-    )
-    has_hiv_program_token = any(
-        token in match_text
-        for token in ['hiv', 'prep', 'pep', 'gbv', 'condom', 'arv', 'emtct', 'stigma']
-    )
-    return has_messaging_token and has_hiv_program_token
-
-
-def _get_hiv_prevention_message_type(indicator_name, indicator_code):
-    match_text = _normalize_dashboard_text(f'{indicator_code or ""} {indicator_name or ""}')
-
-    if 'prep' in match_text:
-        return 'PrEP'
-    if 'pep' in match_text:
-        return 'PEP'
-    if 'gbv' in match_text:
-        return 'GBV'
-    if 'emtct' in match_text:
-        return 'EMTCT'
-    if 'condom' in match_text:
-        return 'Condom Use'
-    if 'treatment' in match_text:
-        return 'HIV Treatment'
-    if 'arv' in match_text:
-        return 'ARV Based Prevention'
-    if 'stigma' in match_text:
-        return 'Stigma Reduction'
-    if 'testing' in match_text:
-        return 'HIV Testing'
-    if 'hiv' in match_text:
-        return 'HIV Messages'
-
-    label = str(indicator_name or '').strip()
-    return label or 'Other HIV Messaging'
+# HIV-message classification moved to analysis.hiv_message_catalog.HivMessageCatalog.
+_is_hiv_prevention_message_indicator = HivMessageCatalog.is_message_indicator
+_get_hiv_prevention_message_type = HivMessageCatalog.message_type
 
 
 def _to_series_key(value):
@@ -374,52 +330,8 @@ def _to_series_key(value):
     return normalized or 'other'
 
 
-def _build_hiv_message_indicator_catalog():
-    name_filter = (
-        models.Q(name__icontains='message')
-        & (
-            models.Q(name__icontains='hiv')
-            | models.Q(name__icontains='prep')
-            | models.Q(name__icontains='pep')
-            | models.Q(name__icontains='gbv')
-            | models.Q(name__icontains='arv')
-            | models.Q(name__icontains='emtct')
-            | models.Q(name__icontains='stigma')
-        )
-    )
-    indicator_rows = Indicator.objects.filter(
-        models.Q(id__in=_EXPLICIT_HIV_MESSAGE_INDICATOR_IDS) | name_filter
-    ).values_list('id', 'name', 'code')
-
-    catalog = {}
-    for indicator_id, indicator_name, indicator_code in indicator_rows.iterator(chunk_size=500):
-        parsed_indicator_id = int(indicator_id or 0)
-        if parsed_indicator_id <= 0:
-            continue
-        if not _is_hiv_prevention_message_indicator(
-            indicator_id=parsed_indicator_id,
-            indicator_name=indicator_name,
-            indicator_code=indicator_code,
-        ):
-            continue
-        catalog[parsed_indicator_id] = _get_hiv_prevention_message_type(
-            indicator_name=indicator_name,
-            indicator_code=indicator_code,
-        )
-    return catalog
-
-
-def _get_hiv_message_indicator_catalog():
-    cached = cache.get(_HIV_MESSAGE_INDICATOR_CATALOG_CACHE_KEY)
-    if isinstance(cached, dict):
-        return cached
-    catalog = _build_hiv_message_indicator_catalog()
-    cache.set(
-        _HIV_MESSAGE_INDICATOR_CATALOG_CACHE_KEY,
-        catalog,
-        timeout=_HIV_MESSAGE_INDICATOR_CATALOG_CACHE_TTL_SECONDS,
-    )
-    return catalog
+_build_hiv_message_indicator_catalog = HivMessageCatalog.build
+_get_hiv_message_indicator_catalog = HivMessageCatalog.get
 
 
 def _get_organization_rollup_catalog():
