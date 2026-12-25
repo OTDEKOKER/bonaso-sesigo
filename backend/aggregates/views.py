@@ -25,6 +25,7 @@ from .pagination import AggregatePagination
 from .serializers import AggregateSerializer, AggregateLightSerializer
 from . import reporting_workbook as rw
 from . import reporting_control
+from .approval import ApprovalService
 
 
 logger = logging.getLogger(__name__)
@@ -157,33 +158,11 @@ class AggregateViewSet(IdempotentMutationMixin, viewsets.ModelViewSet):
     OUTCOME_UPDATED = 'updated'
     OUTCOME_UNCHANGED = 'unchanged'
     OUTCOME_RESET_FROM_REVIEW = 'reset_from_review'
-    # Statuses that represent human review work already done on a record. An
-    # identical re-upload must NOT knock these back to ``pending`` (that would
-    # discard the reviewer's decision and spam re-review notifications); a
-    # *changed* re-upload still resets them but is reported separately so a
-    # reviewer knows a previously-signed-off record moved.
-    REVIEW_LOCKED_STATUSES = {'reviewed', 'approved'}
-
-    # Allowed review-state transitions (audit finding P1). The protective
-    # invariant is that a record may only become ``approved`` from the review
-    # queue (``pending``/``reviewed``) — never straight from ``draft``,
-    # ``flagged`` or ``rejected``, which would let a reviewer sign off data that
-    # never passed correction. This mirrors ``bulk_approve``'s existing
-    # ``status__in=['pending', 'reviewed']`` filter, so single and bulk approval
-    # behave identically. Every OTHER transition stays permissive so no
-    # legitimate reviewer action is broken; re-issuing the current status is an
-    # idempotent no-op (handled below). NOTE: the flag-dismissal restore
-    # (flagged → approved) is a distinct, Manager-only sign-off performed by the
-    # ``unflag`` action, which sets ``approved`` directly and does NOT route
-    # through this map — so restoring a previously-approved-then-flagged record
-    # is unaffected.
-    REVIEW_TRANSITIONS = {
-        'pending': {'draft', 'pending', 'reviewed', 'flagged', 'rejected', 'approved'},
-        'reviewed': {'draft', 'pending', 'reviewed', 'flagged', 'approved'},
-        'flagged': {'draft', 'pending', 'reviewed', 'flagged', 'rejected', 'approved'},
-        'rejected': {'draft', 'pending', 'reviewed', 'flagged', 'rejected', 'approved'},
-        'approved': {'pending', 'reviewed'},
-    }
+    # Review-state rules now live in aggregates.approval.ApprovalService. These
+    # class-level aliases keep existing ``self.REVIEW_*`` call sites working while
+    # the service remains the single source of truth.
+    REVIEW_LOCKED_STATUSES = ApprovalService.REVIEW_LOCKED_STATUSES
+    REVIEW_TRANSITIONS = ApprovalService.REVIEW_TRANSITIONS
 
     queryset = Aggregate.objects.all()
     serializer_class = AggregateSerializer
@@ -283,69 +262,12 @@ class AggregateViewSet(IdempotentMutationMixin, viewsets.ModelViewSet):
         )
 
     def _resolve_open_correction_flags(self, aggregate, *, note):
-        """Close open data-quality flags once a flagged aggregate's value has been
-        corrected and resubmitted (status → ``pending``).
-
-        Without this, correcting a flagged record moves it back into the review
-        queue but leaves its ``open`` flag dangling forever — the record never
-        cleanly "proceeds to the next step" and keeps showing as flagged in the
-        Flags / Data-Quality views. Consistency (coherence) flags are owned by the
-        save-time signal, which re-raises them if the corrected value is still
-        internally inconsistent, so they are skipped here. Never blocks the write.
-        """
-        try:
-            from . import data_quality as dq
-
-            open_flags = Flag.objects.filter(
-                content_type='aggregate', object_id=aggregate.id, status='open',
-            )
-            for flag in open_flags:
-                if (flag.metadata or {}).get('category') == dq.CATEGORY_CONSISTENCY:
-                    continue  # owned by the coherence signal
-                flag.status = 'resolved'
-                flag.resolution_notes = note
-                flag.resolved_at = timezone.now()
-                flag.resolved_by = self.request.user
-                flag.save(update_fields=[
-                    'status', 'resolution_notes', 'resolved_at', 'resolved_by', 'updated_at',
-                ])
-        except Exception:  # flag bookkeeping must never break the primary write
-            logger.exception(
-                "Correction flag auto-resolve failed for aggregate %s",
-                getattr(aggregate, 'pk', None),
-            )
+        """Delegate to ApprovalService (correction path — skips consistency flags)."""
+        ApprovalService(self.request.user).resolve_open_correction_flags(aggregate, note=note)
 
     def _resolve_flags_on_approval(self, aggregate):
-        """Close any flag still open/in-progress on a record at approval time.
-
-        A reviewer may approve a record whose value was affirmed-correct by the
-        submitter (``affirm_correct``) rather than edited, so the flag was never
-        auto-resolved by ``_resolve_open_correction_flags``. Approving is the
-        reviewer accepting the record, so its flags are resolved here. Unlike the
-        correction path this does NOT skip consistency flags: approval is an
-        explicit human sign-off that supersedes the coherence check. Best-effort.
-        """
-        try:
-            open_flags = Flag.objects.filter(
-                content_type='aggregate',
-                object_id=aggregate.id,
-                status__in=['open', 'in_progress'],
-            )
-            for flag in open_flags:
-                flag.status = 'resolved'
-                flag.resolution_notes = (
-                    flag.resolution_notes or 'Resolved on approval of the record.'
-                )
-                flag.resolved_at = timezone.now()
-                flag.resolved_by = self.request.user
-                flag.save(update_fields=[
-                    'status', 'resolution_notes', 'resolved_at', 'resolved_by', 'updated_at',
-                ])
-        except Exception:  # flag bookkeeping must never break the approval
-            logger.exception(
-                "Flag resolve-on-approval failed for aggregate %s",
-                getattr(aggregate, 'pk', None),
-            )
+        """Delegate to ApprovalService (approval path — resolves all open flags)."""
+        ApprovalService(self.request.user).resolve_flags_on_approval(aggregate)
 
     def get_queryset(self):
         queryset = Aggregate.objects.select_related(
@@ -775,22 +697,8 @@ class AggregateViewSet(IdempotentMutationMixin, viewsets.ModelViewSet):
             raise PermissionDenied('Only M&E Managers and admins can approve aggregate records.')
         previous_status = aggregate.status
         # Transition legality (P1). Checked AFTER the role gates so a role/scope
-        # denial still surfaces as 403, not a validation error. Same-status is an
-        # idempotent no-op and always allowed.
-        if previous_status != status_value:
-            allowed_from = self.REVIEW_TRANSITIONS.get(status_value, set())
-            if previous_status not in allowed_from:
-                if status_value == 'approved':
-                    detail = (
-                        f"Cannot approve a '{previous_status}' record. It must pass "
-                        "through review (pending or reviewed) before approval."
-                    )
-                else:
-                    detail = (
-                        f"Cannot change status from '{previous_status}' to "
-                        f"'{status_value}'."
-                    )
-                raise ValidationError(detail)
+        # denial still surfaces as 403, not a validation error.
+        ApprovalService.assert_transition_allowed(previous_status, status_value)
         aggregate.status = status_value
         if status_value == 'pending':
             aggregate.reviewed_at = None
@@ -2666,14 +2574,7 @@ class AggregateViewSet(IdempotentMutationMixin, viewsets.ModelViewSet):
         changed in value. Admins / superusers may, and the approval audit event
         is tagged ``self_approved=True``. Returns the audit-metadata extra to
         merge (``{'self_approved': True}`` or ``None``); raises 403 otherwise."""
-        from .approval import SELF_APPROVE_MESSAGE, submitter_ids_for
-        user = self.request.user
-        submitters = submitter_ids_for([aggregate.id]).get(aggregate.id, set())
-        if user.id in submitters:
-            if is_organization_admin(user):
-                return {'self_approved': True}
-            raise PermissionDenied(SELF_APPROVE_MESSAGE)
-        return None
+        return ApprovalService(self.request.user).self_approval_extra(aggregate)
 
     @action(detail=True, methods=['post'])
     def approve(self, request, pk=None):
@@ -2710,8 +2611,8 @@ class AggregateViewSet(IdempotentMutationMixin, viewsets.ModelViewSet):
         if not aggregate_ids:
             return Response({'error': 'ids list required'}, status=status.HTTP_400_BAD_REQUEST)
 
-        from .approval import submitter_ids_for
-        is_admin = is_organization_admin(request.user)
+        svc = ApprovalService(request.user)
+        is_admin = svc.is_admin()
 
         approved_count = 0
         skipped = 0
@@ -2733,12 +2634,9 @@ class AggregateViewSet(IdempotentMutationMixin, viewsets.ModelViewSet):
             if candidate_ids:
                 list(Aggregate.objects.select_for_update()
                      .filter(id__in=candidate_ids).values_list('id', flat=True))
-            submitters = submitter_ids_for(candidate_ids) if candidate_ids else {}
+            submitters = svc.submitter_ids_for(candidate_ids) if candidate_ids else {}
             if not is_admin:
-                self_skipped_ids = {
-                    i for i in candidate_ids
-                    if request.user.id in submitters.get(i, set())
-                }
+                self_skipped_ids = svc.self_skipped_ids(candidate_ids, submitters)
             found_ids = candidate_ids - self_skipped_ids
             affected_pairs = {
                 (row['project_id'], row['indicator_id'])
@@ -2929,8 +2827,8 @@ class AggregateViewSet(IdempotentMutationMixin, viewsets.ModelViewSet):
         if not aggregate_ids:
             return Response({'error': 'ids list required'}, status=status.HTTP_400_BAD_REQUEST)
 
-        from .approval import submitter_ids_for
-        is_admin = is_organization_admin(request.user)
+        svc = ApprovalService(request.user)
+        is_admin = svc.is_admin()
 
         reviewed_at = timezone.now()
         affected_pairs = set()
@@ -2948,13 +2846,10 @@ class AggregateViewSet(IdempotentMutationMixin, viewsets.ModelViewSet):
             if candidate_ids:
                 list(Aggregate.objects.select_for_update()
                      .filter(id__in=candidate_ids).values_list('id', flat=True))
-            submitters = submitter_ids_for(candidate_ids) if candidate_ids else {}
+            submitters = svc.submitter_ids_for(candidate_ids) if candidate_ids else {}
             # Problem B: a Manager may not restore (approve) their own records.
             if not is_admin:
-                self_skipped_ids = {
-                    i for i in candidate_ids
-                    if request.user.id in submitters.get(i, set())
-                }
+                self_skipped_ids = svc.self_skipped_ids(candidate_ids, submitters)
             found_ids = candidate_ids - self_skipped_ids
             affected_pairs = {
                 (row['project_id'], row['indicator_id'])
