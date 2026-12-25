@@ -76,3 +76,16 @@ class CacheIntegrationIsolationTests(SimpleTestCase):
         b = cached_analytics_response(_req("live", user_id=2, query={"p": "1"}), "iso3", lambda: {"u": 2})
         self.assertEqual(a.data, {"u": 1})
         self.assertEqual(b.data, {"u": 2}, "a different user must not receive another user's cached payload")
+
+    def test_cross_mode_entries_are_independent(self):
+        # Priming/overwriting one mode's entry must never surface in the other —
+        # the invalidation-isolation guarantee.
+        live = _req("live", query={"project": "5"})
+        train = _req("training", query={"project": "5"})
+        self.assertEqual(cached_analytics_response(live, "iso4", lambda: {"m": "LIVE"}).data, {"m": "LIVE"})
+        self.assertEqual(cached_analytics_response(train, "iso4", lambda: {"m": "TRAIN"}).data, {"m": "TRAIN"})
+        # Each mode keeps its own cached value; the other's priming did not overwrite it.
+        self.assertEqual(
+            cached_analytics_response(live, "iso4", lambda: {"m": "RECOMPUTE"}).data, {"m": "LIVE"})
+        self.assertEqual(
+            cached_analytics_response(train, "iso4", lambda: {"m": "RECOMPUTE"}).data, {"m": "TRAIN"})

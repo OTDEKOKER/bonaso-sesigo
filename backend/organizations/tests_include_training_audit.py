@@ -6,6 +6,8 @@ request (deduped), non-fatally, with no beneficiary PII. These tests verify the
 event is written for an admin, deduped within a request, and NOT written for a
 non-admin or when the exception is not invoked.
 """
+from unittest.mock import patch
+
 from rest_framework.test import APIRequestFactory
 from rest_framework.request import Request
 from django.test import TestCase
