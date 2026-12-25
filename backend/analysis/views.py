@@ -38,6 +38,7 @@ from projects.scope import (
 )
 from .cache import cached_analytics_response
 from .hiv_message_catalog import HivMessageCatalog
+from .organization_rollup import OrganizationRollupResolver
 from .home_actions import build_home_actions
 from .serializers import ReportSerializer, SavedQuerySerializer, ScheduledReportSerializer, CoordinatorTargetSerializer
 from .services.coordinator_rollups import get_coordinator_performance, performance_status as coordinator_performance_status, fiscal_quarter_range, compute_actuals_for_specs
@@ -159,147 +160,23 @@ def _normalize_dashboard_text(value):
     return re.sub(r'[^a-z0-9]+', ' ', str(value or '').lower()).strip()
 
 
-_ORG_CANONICAL_ALIASES = {
-    'bonela': 'BONELA',
-    'mbge': 'MBGE',
-    'men boys': 'MBGE',
-    'men and boys': 'MBGE',
-    'men boys for gender equality': 'MBGE',
-    'men and boys for gender equality': 'MBGE',
-    'men boys for gender equality mbge': 'MBGE',
-    'men and boys for gender equality mbge': 'MBGE',
-    'gfc': 'Gende Fountain',
-    'gender fountain': 'Gende Fountain',
-    'gender fountain center': 'Gende Fountain',
-    'gende fountain': 'Gende Fountain',
-    'ovajua': 'Ovajuha',
-    'ovajhuha': 'Ovajuha',
-    'ovajuha': 'Ovajuha',
-    'inspired horizons': 'Inpired Horizons',
-    'inspired hozirons': 'Inpired Horizons',
-    'inpired horizons': 'Inpired Horizons',
-    'tebelopele': 'TEBELOPELE',
-    'tebe lopele': 'TEBELOPELE',
-    'bonepwa': 'BONEPWA',
-    'bone pwa': 'BONEPWA',
-    'makgabaneng': 'MAKGABANENG',
-    'mak gabaneng': 'MAKGABANENG',
-    'aheeme': 'AHEEME',
-    'a he eme': 'AHEEME',
-}
-
-_RECOGNIZED_PARENT_ORGANIZATIONS = {
-    'BONELA',
-    'MBGE',
-    'TEBELOPELE',
-    'BONEPWA',
-    'MAKGABANENG',
-}
+# Organization name aliases + recognised parents moved to
+# analysis.organization_rollup.OrganizationRollupResolver.
+_ORG_CANONICAL_ALIASES = OrganizationRollupResolver.ALIASES
+_RECOGNIZED_PARENT_ORGANIZATIONS = OrganizationRollupResolver.RECOGNIZED_PARENTS
 
 
-def _canonicalize_organization_name(name):
-    normalized = _normalize_dashboard_text(name)
-    if normalized in _ORG_CANONICAL_ALIASES:
-        return _ORG_CANONICAL_ALIASES[normalized]
-    return str(name or '').strip()
+# Organization naming/type + roll-up resolution moved to
+# analysis.organization_rollup.OrganizationRollupResolver.
+_canonicalize_organization_name = OrganizationRollupResolver.canonicalize_name
+_is_bonaso_organization_name = OrganizationRollupResolver.is_bonaso_name
+_is_seed_coordinator_organization_name = OrganizationRollupResolver.is_seed_coordinator_name
+_normalize_organization_type = OrganizationRollupResolver.normalize_type
+_get_effective_organization_type = OrganizationRollupResolver.effective_type
+_is_coordinator_portfolio_organization = OrganizationRollupResolver.is_coordinator_portfolio
 
 
-def _is_bonaso_organization_name(name):
-    return _canonicalize_organization_name(name) == 'BONASO'
-
-
-def _is_seed_coordinator_organization_name(name):
-    canonical = _canonicalize_organization_name(name)
-    return canonical in _RECOGNIZED_PARENT_ORGANIZATIONS and canonical != 'BONASO'
-
-
-def _normalize_organization_type(org_type):
-    normalized = str(org_type or '').strip().lower()
-    if not normalized:
-        return ''
-    legacy_to_canonical = {
-        'headquarters': 'senior_coordinator',
-        'regional': 'coordinator',
-        'district': 'coordinator',
-        'partner': 'subgrantee',
-        'ngo': 'senior_coordinator',
-        'government': 'funder',
-    }
-    return legacy_to_canonical.get(normalized, normalized)
-
-
-def _get_effective_organization_type(name, org_type):
-    if _is_bonaso_organization_name(name):
-        return 'senior_coordinator'
-    if _is_seed_coordinator_organization_name(name):
-        return 'coordinator'
-    return _normalize_organization_type(org_type)
-
-
-def _is_coordinator_portfolio_organization(subject):
-    return _get_effective_organization_type(subject.get('name'), subject.get('type')) == 'coordinator'
-
-
-def _resolve_coordinator_rollup_organization(organization_id, fallback_label, organization_by_id, project_id=None):
-    # Rep-1 / §8: under HIERARCHY_SOURCE='project' the coordinator an org rolls up
-    # to is resolved from the PROJECT's own ProjectOrganizationHierarchy (parent
-    # walk + POH-derived coordinator status), NOT from organisation names or the
-    # global Organization.parent tree. Default 'global' keeps the legacy name-based
-    # walk below byte-for-byte. Requires a concrete project (rollups across all
-    # projects fall back to the legacy path).
-    if organization_id and project_id is not None:
-        from projects.derived_roles import hierarchy_source
-        if hierarchy_source() == "project":
-            from projects.hierarchy_service import get_project_rollup_coordinator
-            coord_id = get_project_rollup_coordinator(project_id, organization_id)
-            if coord_id:
-                label = str(
-                    (organization_by_id.get(int(coord_id)) or {}).get('name')
-                    or fallback_label or 'Unassigned org'
-                )
-                return {'key': str(coord_id), 'label': label}
-            # No POH coordinator for this org -> fall through to the legacy path.
-
-    if not organization_id:
-        return {
-            'key': f'name:{fallback_label or "Unassigned org"}',
-            'label': fallback_label or 'Unassigned org',
-        }
-
-    current = organization_by_id.get(int(organization_id))
-    last_known = current
-    visited = set()
-
-    while current:
-        current_id = current.get('id')
-        if not current_id or current_id in visited:
-            break
-        visited.add(current_id)
-        last_known = current
-
-        if _is_coordinator_portfolio_organization(current):
-            label = str(current.get('name') or fallback_label or 'Unassigned org')
-            return {
-                'key': str(current_id),
-                'label': label,
-            }
-
-        parent_id = current.get('parent_id')
-        if not parent_id:
-            break
-        current = organization_by_id.get(int(parent_id))
-
-    if last_known:
-        label = str(last_known.get('name') or fallback_label or 'Unassigned org')
-        return {
-            'key': str(last_known.get('id') or f'name:{label}'),
-            'label': label,
-        }
-
-    return {
-        'key': str(organization_id),
-        'label': fallback_label or 'Unassigned org',
-    }
+_resolve_coordinator_rollup_organization = OrganizationRollupResolver.resolve_coordinator
 
 
 _HIV_PREVENTION_MESSAGE_TYPE_PALETTE = [
@@ -315,8 +192,7 @@ _HIV_PREVENTION_MESSAGE_TYPE_PALETTE = [
 
 # HIV-message indicator ids + catalog cache config moved to
 # analysis.hiv_message_catalog.HivMessageCatalog.
-_ORGANIZATION_ROLLUP_CATALOG_CACHE_KEY = 'analysis:dashboard:organization_rollup_catalog:v1'
-_ORGANIZATION_ROLLUP_CATALOG_CACHE_TTL_SECONDS = 10 * 60
+# Organization rollup catalog cache config moved to OrganizationRollupResolver.
 _MESSAGE_ANALYTICS_RESPONSE_CACHE_TTL_SECONDS = 5 * 60
 
 
@@ -334,26 +210,7 @@ _build_hiv_message_indicator_catalog = HivMessageCatalog.build
 _get_hiv_message_indicator_catalog = HivMessageCatalog.get
 
 
-def _get_organization_rollup_catalog():
-    cached = cache.get(_ORGANIZATION_ROLLUP_CATALOG_CACHE_KEY)
-    if isinstance(cached, dict):
-        return cached
-
-    organization_by_id = {
-        organization.id: {
-            'id': organization.id,
-            'name': organization.name,
-            'type': organization.type,
-            'parent_id': organization.parent_id,
-        }
-        for organization in Organization.objects.only('id', 'name', 'type', 'parent_id')
-    }
-    cache.set(
-        _ORGANIZATION_ROLLUP_CATALOG_CACHE_KEY,
-        organization_by_id,
-        timeout=_ORGANIZATION_ROLLUP_CATALOG_CACHE_TTL_SECONDS,
-    )
-    return organization_by_id
+_get_organization_rollup_catalog = OrganizationRollupResolver.catalog
 
 
 def _message_analytics_effective_scope_signature(effective_org_ids):
