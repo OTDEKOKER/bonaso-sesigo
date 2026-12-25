@@ -5,8 +5,9 @@
 
 /* Sesigo Platform - Visual Design System (Light) */
 :root {
-  --green-primary: #1CE783;
+  --green-primary: #1CE783; /* brand/logo only */
   --green-dark: #0FA968;
+  --green-deep: #0B7A45;    /* primary buttons, links, active tabs (AA on white) */
   --green-light: #3BFFB4;
   --green-soft: #c8f9df;
   --gray-dark: #27272A;
@@ -33,11 +34,12 @@
      overlapping it. Keep in sync with AppHeader's h-16 (4rem). */
   --app-header-height: 4rem;
 
-  --radius: 0.75rem;
-  --radius-sm: 0.5rem;
-  --radius-md: 0.75rem;
-  --radius-lg: 1rem;
-  --radius-xl: 1.5rem;
+  /* One 6px radius for cards, inputs and buttons; pills (full) only for status. */
+  --radius: 0.375rem;
+  --radius-sm: 0.375rem;
+  --radius-md: 0.375rem;
+  --radius-lg: 0.375rem;
+  --radius-xl: 0.375rem;
   --radius-full: 9999px;
 
   --background: var(--white);
@@ -46,8 +48,8 @@
   --card-foreground: var(--text-primary);
   --popover: var(--white);
   --popover-foreground: var(--text-primary);
-  --primary: var(--green-primary);
-  --primary-foreground: var(--text-primary);
+  --primary: var(--green-deep);
+  --primary-foreground: var(--white);
   --secondary: var(--gray-light);
   --secondary-foreground: var(--text-primary);
   --muted: var(--gray-light);
@@ -90,8 +92,8 @@
   --card-foreground: oklch(0.97 0 0);
   --popover: var(--gray-surface);
   --popover-foreground: oklch(0.97 0 0);
-  --primary: var(--green-primary);
-  --primary-foreground: #052814;
+  --primary: var(--green-deep);
+  --primary-foreground: var(--white);
   --secondary: var(--gray-surface-elevated);
   --secondary-foreground: oklch(0.97 0 0);
   --muted: #202833;
@@ -128,7 +130,7 @@
 }
 
 @theme inline {
-  --font-sans: var(--font-inter), system-ui, -apple-system, sans-serif;
+  --font-sans: var(--font-source-sans), system-ui, -apple-system, sans-serif;
   --font-mono: var(--font-mono-geist), ui-monospace, 'Cascadia Code', monospace;
   --color-background: var(--background);
   --color-foreground: var(--foreground);
@@ -180,7 +182,7 @@
     @apply border-border outline-ring/50;
   }
   body {
-    @apply bg-background text-foreground text-sm;
+    @apply bg-background text-foreground text-[15px] leading-[22px];
     font-feature-settings: "rlig" 1, "calt" 1, "ss01" 1;
     text-rendering: optimizeLegibility;
     -webkit-font-smoothing: antialiased;
@@ -197,10 +199,16 @@
     font-variant-numeric: tabular-nums;
   }
 
-  /* Consistent heading weight */
+  /* Consistent heading weight; no letter-spacing (Phase 1 type scale). */
   h1, h2, h3, h4, h5, h6 {
     font-weight: 600;
-    letter-spacing: -0.01em;
+  }
+  h1 { font-size: 26px; line-height: 32px; }
+  h2 { font-size: 18px; line-height: 26px; }
+
+  /* Loading placeholders respect reduced-motion. */
+  @media (prefers-reduced-motion: reduce) {
+    .animate-pulse { animation: none; }
   }
 }
 

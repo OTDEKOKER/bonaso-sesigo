@@ -1,6 +1,6 @@
 import type { Metadata } from "next"
 import Script from "next/script"
-import { Inter, Geist_Mono } from "next/font/google"
+import { Source_Sans_3, Geist_Mono } from "next/font/google"
 
 import { Analytics } from "@vercel/analytics/next"
 import { ThemeProvider } from "@/components/theme-provider"
@@ -10,11 +10,14 @@ import { NetworkStatus } from "@/components/pwa/network-status"
 import { SyncStatus } from "@/components/pwa/sync-status"
 import "./globals.css"
 
-const inter = Inter({
+// Source Sans 3, self-hosted via next/font. latin-ext covers Setswana
+// characters (e.g. š, U+0161). One UI family; Geist_Mono is kept only for
+// code/technical identifiers.
+const sourceSans = Source_Sans_3({
   subsets: ["latin", "latin-ext"],
-  variable: "--font-inter",
+  variable: "--font-source-sans",
   display: "swap",
-  weight: ["300", "400", "500", "600", "700"],
+  weight: ["400", "600", "700"],
 })
 
 const geistMono = Geist_Mono({
@@ -44,7 +47,7 @@ export default function RootLayout({
   children: React.ReactNode
 }>) {
   return (
-    <html lang="en" className={`${inter.variable} ${geistMono.variable}`} suppressHydrationWarning>
+    <html lang="en" className={`${sourceSans.variable} ${geistMono.variable}`} suppressHydrationWarning>
       <body className="font-sans antialiased">
         {disableSwInDev ? (
           <Script id="disable-dev-sw" strategy="beforeInteractive">
