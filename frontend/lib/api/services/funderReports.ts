@@ -138,9 +138,39 @@ export interface PeriodQuery {
   indicator_group?: (number | string)[];
 }
 
+/** Ad-hoc (unsaved) figure spec — same engine as saved figures, no ReportFigure. */
+export interface AdHocFigureQuery extends PeriodQuery {
+  indicator_ids: (number | string)[];
+  group_by?: string;
+  secondary_group_by?: string;
+  chart_type?: ChartType;
+  target_mode?: string;
+  title?: string;
+  /**
+   * Presentation-only label overrides. `indicator_labels` renames each
+   * indicator's bar/series to a short label ({ indicatorId: label }); it never
+   * changes what is queried or computed. `value_series_label` renames the single
+   * auto "Value" series (e.g. "Achieved") on a chart with no secondary split.
+   */
+  indicator_labels?: Record<string, string>;
+  value_series_label?: string;
+  /** When grouping by organization, also draw assigned-but-not-reporting orgs as
+   *  zero bars (a coverage/gap view) instead of only orgs that have data. */
+  include_non_reporting?: boolean;
+}
+
 const B = '/reports';
 
 export const funderReportsService = {
+  /**
+   * Generate a chart from an ad-hoc spec (indicators + dimension(s) + chart type)
+   * WITHOUT saving a ReportFigure. Runs the same scope-safe, approved-only engine
+   * the funder report uses, so /explore charts match the report exactly.
+   */
+  async adhocGenerate(query: AdHocFigureQuery): Promise<GeneratedFigure> {
+    const { data } = await api.post<GeneratedFigure>(`${B}/adhoc-generate/`, query);
+    return data;
+  },
   async listTemplates(params?: { project?: number; funder?: string; reporting_year?: string; is_active?: boolean }): Promise<ReportTemplate[]> {
     const { data } = await api.get<PaginatedResponse<ReportTemplate> | ReportTemplate[]>(
       `${B}/templates/`, params as Record<string, string | number | boolean | undefined>);

@@ -79,3 +79,23 @@ class FunderReportTrainingIsolationTests(ReportBase):
         out = generate_figure(fig, project=self.project, period_start=PS, period_end=PE)
         self.assertEqual(out["totals"]["total"], 100,
                          "training Male leaf (7777) must be excluded from the sex breakdown")
+
+    def test_unapproved_training_leaf_excluded(self):
+        # A pending (unapproved) training leaf is excluded on BOTH axes (status +
+        # is_training) — approved-only AND live-only.
+        self._fact(self.org_a, 70)
+        self._training_leaf(self.org_a, 4242, statusv="pending")
+        out = generate_figure(self._figure(figure_number="UA"),
+                              project=self.project, period_start=PS, period_end=PE)
+        self.assertEqual(out["totals"]["total"], 70)
+
+    def test_empty_dataset_warns_and_totals_zero(self):
+        # No approved live facts at all → the figure must not invent a total and
+        # should surface a completeness warning (never a crash).
+        out = generate_figure(self._figure(figure_number="E0"),
+                              project=self.project, period_start=PS, period_end=PE)
+        self.assertEqual(out.get("totals", {}).get("total", 0), 0)
+        self.assertTrue(
+            any("no approved data" in str(w).lower() for w in out.get("warnings", [])),
+            f"expected a 'no approved data' warning, got {out.get('warnings')}",
+        )

@@ -364,6 +364,37 @@ class ApiTests(ReportBase):
         self.assertEqual(len(resp.data["sections"]), 1)
         self.assertEqual(resp.data["period_label"], "Q1 2024/25")
 
+    def test_adhoc_generate_with_secondary_dimension(self):
+        # /explore posts an unsaved spec; the secondary dimension splits each
+        # primary category into series (e.g. sex within CSO), same as a saved
+        # grouped figure — proving the generic builder is not hardcoded.
+        self._fact(self.org_a, 60, secondary="Male")
+        self._fact(self.org_a, 40, secondary="Female")
+        self.client.force_authenticate(self.admin)
+        resp = self.client.post("/api/reports/adhoc-generate/", {
+            "project": self.project.id, "quarter": 1, "fiscal_year": 2024,
+            "indicator_ids": [self.ind_reach.id],
+            "group_by": "organization", "secondary_group_by": "sex",
+            "chart_type": "grouped_bar",
+        }, format="json")
+        self.assertEqual(resp.status_code, status.HTTP_200_OK, resp.data)
+        self.assertIn("Alpha CSO", resp.data["categories"])
+        self.assertEqual({s["name"] for s in resp.data["series"]}, {"Male", "Female"})
+        self.assertEqual(resp.data["totals"]["total"], 100)
+
+    def test_adhoc_generate_collapses_duplicate_secondary(self):
+        # A secondary equal to the primary is meaningless; the view drops it so
+        # the engine returns a single-series result instead of erroring.
+        self._fact(self.org_a, 25)
+        self.client.force_authenticate(self.admin)
+        resp = self.client.post("/api/reports/adhoc-generate/", {
+            "project": self.project.id, "quarter": 1, "fiscal_year": 2024,
+            "indicator_ids": [self.ind_reach.id],
+            "group_by": "organization", "secondary_group_by": "organization",
+        }, format="json")
+        self.assertEqual(resp.status_code, status.HTTP_200_OK, resp.data)
+        self.assertEqual(resp.data["secondary_grouping_dimension"], "none")
+
 
 class SelfServiceAndSharingTests(ReportBase):
     def _make_client_user(self):

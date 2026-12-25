@@ -158,11 +158,15 @@ class _AdHocRelated:
 
 
 class _AdHocMapping:
-    def __init__(self, indicator, role):
+    def __init__(self, indicator, role, label_override=""):
         self.indicator = indicator
         self.indicator_id = indicator.id
         self.role = role
-        self.label_override = ""
+        # When grouping by (or splitting on) indicator, the engine labels each
+        # bucket with ``label_override or indicator.name`` — so a caller-supplied
+        # short label (e.g. "GBV messages") replaces the long catalogue name
+        # WITHOUT touching the numbers, which are still computed from live data.
+        self.label_override = label_override or ""
 
 
 class _AdHocFigure:
@@ -175,14 +179,18 @@ class _AdHocFigure:
     secondary_grouping_dimension = Dimension.NONE
 
     def __init__(self, *, indicators, grouping_dimension, chart_type, target_mode,
-                 calculation_mode, title):
+                 calculation_mode, title, secondary_grouping_dimension=Dimension.NONE,
+                 indicator_labels=None):
         self.title = title
         self.chart_type = chart_type
         self.grouping_dimension = grouping_dimension
+        self.secondary_grouping_dimension = secondary_grouping_dimension
         self.target_mode = target_mode
         self.calculation_mode = calculation_mode
+        labels = indicator_labels or {}
         self.mappings = _AdHocRelated(
-            _AdHocMapping(ind, MappingRole.ACHIEVED) for ind in indicators
+            _AdHocMapping(ind, MappingRole.ACHIEVED, labels.get(ind.id))
+            for ind in indicators
         )
         self.filters = _AdHocRelated([])
 
@@ -196,6 +204,24 @@ def _parse_id_list(value):
         except (TypeError, ValueError):
             continue
     return ids
+
+
+def _parse_label_map(value):
+    """Coerce a caller-supplied {indicator_id: label} map (JSON object or ignored
+    if malformed) into {int: str}. Non-integer keys / blank labels are skipped, so
+    a bad entry silently falls back to the catalogue name rather than erroring."""
+    if not isinstance(value, dict):
+        return {}
+    out = {}
+    for key, label in value.items():
+        try:
+            ind_id = int(str(key).strip())
+        except (TypeError, ValueError):
+            continue
+        text = str(label or "").strip()
+        if text:
+            out[ind_id] = text
+    return out
 
 
 def _validate_choice(value, choices, field):
@@ -226,6 +252,13 @@ class AdHocFigureGenerateView(APIView):
 
         grouping_dimension = _validate_choice(
             str(data.get("group_by") or Dimension.INDICATOR), Dimension.choices, "group_by")
+        # Optional second split (series within each category), e.g. message type
+        # by CSO or age × sex. Defaults to NONE, so existing single-dimension
+        # callers are unaffected. Collapsed to NONE if it duplicates the primary.
+        secondary_grouping_dimension = _validate_choice(
+            str(data.get("secondary_group_by") or Dimension.NONE), Dimension.choices, "secondary_group_by")
+        if secondary_grouping_dimension == grouping_dimension:
+            secondary_grouping_dimension = Dimension.NONE
         chart_type = _validate_choice(
             str(data.get("chart_type") or ChartType.GROUPED_BAR), ChartType.choices, "chart_type")
         target_mode = _validate_choice(
@@ -235,24 +268,54 @@ class AdHocFigureGenerateView(APIView):
             if target_mode != TargetMode.NONE else CalculationMode.NONE
         )
 
-        indicators = list(Indicator.objects.filter(id__in=indicator_ids))
+        # Preserve the caller's indicator order: the engine keeps INDICATOR-grouped
+        # categories in mapping order (so cascades read testing→positive→linked in
+        # sequence), but a plain ``filter(id__in=…)`` returns catalogue order. Re-key
+        # by the requested order and drop unknown ids.
+        by_id = {ind.id: ind for ind in Indicator.objects.filter(id__in=indicator_ids)}
+        seen = set()
+        indicators = []
+        for iid in indicator_ids:
+            ind = by_id.get(iid)
+            if ind is not None and iid not in seen:
+                seen.add(iid)
+                indicators.append(ind)
         if not indicators:
             raise ValidationError("No matching indicators.")
+
+        # Optional presentation-only overrides: rename indicator buckets/series to
+        # short labels ({indicator_id: label}) and rename the single "Value" series.
+        # These NEVER change what is queried or computed — only the labels on the
+        # returned chart — so preset galleries can match an external sheet's wording
+        # while every number stays live and scope-safe.
+        indicator_labels = _parse_label_map(data.get("indicator_labels"))
+        value_series_label = str(data.get("value_series_label") or "").strip()
 
         figure = _AdHocFigure(
             indicators=indicators,
             grouping_dimension=grouping_dimension,
+            secondary_grouping_dimension=secondary_grouping_dimension,
             chart_type=chart_type,
             target_mode=target_mode,
             calculation_mode=calculation_mode,
             title=str(data.get("title") or "Ad-hoc figure"),
+            indicator_labels=indicator_labels,
         )
 
+        include_non_reporting = str(data.get("include_non_reporting") or "").lower() in ("1", "true", "yes", "on")
         org_ids, filters, include_unapproved, _mode = resolve_generation_context(request, project)
         payload = generate_figure(
             figure, project=project, period_start=period_start, period_end=period_end,
             org_ids=org_ids, include_unapproved=include_unapproved, filters=filters,
+            include_non_reporting=include_non_reporting,
         )
+        # Rename the lone auto "Value" series (a chart with no secondary split) when
+        # the caller supplied a name, e.g. "Achieved". Multi-series figures already
+        # carry meaningful names, so only the single-series default is touched.
+        if value_series_label:
+            series = payload.get("series") or []
+            if len(series) == 1 and series[0].get("name") == "Value":
+                series[0]["name"] = value_series_label
         payload["period_label"] = label
         return Response(payload)
 

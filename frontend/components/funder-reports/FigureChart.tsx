@@ -89,13 +89,16 @@ function StatStrip({ figure }: { figure: GeneratedFigure }) {
 
 // ── shared tooltip ──────────────────────────────────────────────────────────
 function makeTooltip(figure: GeneratedFigure) {
-  const Custom = ({ active, payload, label }: { active?: boolean; payload?: Array<{ name: string; value: number; color: string }>; label?: string }) => {
+  const Custom = ({ active, payload, label }: { active?: boolean; payload?: Array<{ name: string; value: number; color: string; payload?: { name?: string } }>; label?: string }) => {
     if (!active || !payload?.length) return null;
-    const idx = figure.categories.indexOf(String(label));
+    // Prefer the category name off the row payload — for some layouts Recharts
+    // passes the numeric index as `label`, which would show "0"/"6" as a heading.
+    const heading = payload[0]?.payload?.name ?? String(label ?? "");
+    const idx = figure.categories.indexOf(heading);
     const ach = idx >= 0 ? figure.achievement_percent?.[idx] : undefined;
     return (
       <div className="rounded-md border bg-background px-3 py-2 text-xs shadow-md">
-        <div className="mb-1 font-medium">{label}</div>
+        <div className="mb-1 font-medium">{heading}</div>
         {payload.map((p) => (
           <div key={p.name} className="flex items-center gap-2">
             <span className="inline-block h-2 w-2 rounded-sm" style={{ background: p.color }} />
@@ -259,7 +262,22 @@ function ComplianceTable({ figure }: { figure: GeneratedFigure }) {
   );
 }
 
-export function FigureChart({ figure, height = 320 }: { figure: GeneratedFigure; height?: number }) {
+export function FigureChart({
+  figure,
+  height = 320,
+  colorByCategory = false,
+  onCategoryClick,
+}: {
+  figure: GeneratedFigure;
+  height?: number;
+  /** Colour each bar of a single-series bar chart by its category (like slices),
+   *  instead of one flat series colour. Opt-in — funder-report figures keep the
+   *  flat colour. */
+  colorByCategory?: boolean;
+  /** When set, bar categories become clickable (drill-down). Opt-in — omitted by
+   *  the funder report, so its charts stay non-interactive. */
+  onCategoryClick?: (category: string) => void;
+}) {
   const rows = toRows(figure);
   const seriesNames = figure.series.map((s) => s.name);
   const isHorizontal = figure.chart_type === "horizontal_bar";
@@ -268,6 +286,11 @@ export function FigureChart({ figure, height = 320 }: { figure: GeneratedFigure;
   const isCascade = figure.chart_type === "cascade";
   const isTableType = figure.chart_type === "table";
   const showStats = isTarget || isCascade || figure.ratio_percent != null;
+  // Per-category colouring only makes sense for a plain single-series bar chart
+  // (not stacked, not achieved-vs-target, not line/pie).
+  const perCategoryColor =
+    colorByCategory && seriesNames.length === 1 && !isStacked && !isTarget &&
+    (figure.chart_type === "grouped_bar" || figure.chart_type === "horizontal_bar");
 
   // Reporting-compliance matrix — its own status-badge table (not a chart).
   if (figure.chart_type === "compliance") return <ComplianceTable figure={figure} />;
@@ -329,6 +352,7 @@ export function FigureChart({ figure, height = 320 }: { figure: GeneratedFigure;
         data={rows}
         layout={isHorizontal ? "vertical" : "horizontal"}
         margin={{ top: barLabels ? 20 : 8, right: 16, bottom: isHorizontal ? 8 : (many ? 12 : 8), left: isHorizontal ? 24 : 8 }}
+        className={onCategoryClick ? "cursor-pointer" : undefined}
       >
         <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
         {isHorizontal ? (
@@ -344,10 +368,17 @@ export function FigureChart({ figure, height = 320 }: { figure: GeneratedFigure;
           </>
         )}
         <Tooltip content={Tip} />
-        <Legend />
+        {/* A per-category-coloured single series carries no useful legend (one
+            series, many colours), so drop it in that mode. */}
+        {!perCategoryColor && <Legend />}
         {seriesNames.map((name, i) => (
           <Bar key={name} dataKey={name} stackId={isStacked ? "s" : undefined}
-               fill={isTarget ? SESIGO_SEMANTIC_COLORS.achieved : seriesColor(i)} radius={[2, 2, 0, 0]}>
+               fill={isTarget ? SESIGO_SEMANTIC_COLORS.achieved : seriesColor(i)} radius={[2, 2, 0, 0]}
+               onClick={onCategoryClick ? (data: { payload?: { name?: string } }) => {
+                 const nm = data?.payload?.name;
+                 if (nm) onCategoryClick(String(nm));
+               } : undefined}>
+            {perCategoryColor && rows.map((_, ci) => <Cell key={ci} fill={seriesColor(ci)} />)}
             {barLabels && !isHorizontal && (
               <LabelList dataKey={name} position="top" formatter={(v: number) => fmt(v)} style={{ fontSize: 10, fill: "#475569" }} />
             )}

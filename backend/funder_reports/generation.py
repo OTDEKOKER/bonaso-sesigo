@@ -75,13 +75,16 @@ _FILTER_FIELD = {
 
 class FigureGenerator:
     def __init__(self, figure, *, project, period_start, period_end, org_ids=None,
-                 include_unapproved=False, filters=None):
+                 include_unapproved=False, filters=None, include_non_reporting=False):
         self.figure = figure
         self.project = project
         self.period_start = period_start
         self.period_end = period_end
         self.org_ids = set(org_ids) if org_ids is not None else None
         self.include_unapproved = include_unapproved
+        # When grouping by organization, also draw the assigned-but-not-reporting
+        # orgs as zero bars (a coverage/gap view), instead of only those with data.
+        self.include_non_reporting = include_non_reporting
         # ``filters`` is the caller's already-scope-safe request filter dict
         # (the view intersects any org/coordinator filter with the user's
         # allowed scope before we see it — see permissions.scoped_filters).
@@ -162,6 +165,23 @@ class FigureGenerator:
 
         result['totals'] = totals
         result['completeness'] = self._completeness(indicator_ids)
+        # Coverage view: when grouping by organization, append the assigned-but-not-
+        # reporting orgs as explicit zero bars so gaps are visible (not just hidden
+        # by absence). Only for org grouping — for other dims "missing org" has no
+        # category to attach to.
+        if self.include_non_reporting and primary_dim == Dimension.ORGANIZATION:
+            shown = set(category_keys)
+            pad_ids = [oid for oid in result['completeness'].get('missing_organization_ids', []) if oid not in shown]
+            if pad_ids:
+                names = dict(Organization.objects.filter(id__in=pad_ids).values_list('id', 'name'))
+                for oid in pad_ids:
+                    result['categories'].append(names.get(oid, f'Org {oid}'))
+                    for s in result['series']:
+                        s['data'].append(0)
+                if target_values is not None:
+                    result['target'].extend([0] * len(pad_ids))
+                    if result.get('achievement_percent') is not None:
+                        result['achievement_percent'].extend([None] * len(pad_ids))
         result['narrative'] = self._narrative(totals, categories, series)
         # Context echoed for display, snapshotting and export parity.
         result['applied_filters'] = {k: v for k, v in self.filters.items() if v not in (None, '', [])}
@@ -191,6 +211,11 @@ class FigureGenerator:
             qs = qs.filter(organization_id__in=self.org_ids or [0])
         qs = self._apply_request_filters(qs)
         qs = self._apply_filters(qs)
+        # Collapse duplicate submissions (old + main indicator variant reported
+        # for the same org/project/period) so a figure counts each canonical
+        # metric once instead of summing the deprecated twin on top.
+        from aggregates.canonical_rollup import exclude_duplicate_facts
+        qs = exclude_duplicate_facts(qs)
         return qs
 
     def _apply_request_filters(self, qs):
@@ -305,6 +330,12 @@ class FigureGenerator:
         p_labels = self._labels_for(primary_dim, category_keys, label_by_indicator)
 
         if s_field:
+            # Series order is deterministic, not database-encounter order: by the
+            # configured mapping order for an indicator split (so screened→eligible→
+            # referred etc. read in sequence), by the indicator's configured value
+            # order for a category split (e.g. provider types), and youngest→oldest
+            # for an age split. Values not in the config keep their order, last.
+            series_keys = self._order_series_keys(secondary_dim, series_keys, label_by_indicator)
             series = []
             s_labels = self._labels_for(secondary_dim, series_keys, label_by_indicator)
             for sk, sname in zip(series_keys, s_labels):
@@ -316,6 +347,41 @@ class FigureGenerator:
             series = [{'name': 'Value', 'data': [round(cell[(pk, '_')], 2) for pk in category_keys]}]
 
         return p_labels, series, category_keys
+
+    def _order_series_keys(self, dim, keys, label_by_indicator):
+        """Order the secondary-split series keys deterministically (see call site)."""
+        if dim == Dimension.INDICATOR:
+            order = {k: i for i, k in enumerate(label_by_indicator)}
+            return sorted(keys, key=lambda k: order.get(k, len(order)))
+        if dim == Dimension.AGE:
+            from indicators.disaggregation import _age_band_sort_key
+            return sorted(keys, key=lambda k: _age_band_sort_key(str(k)))
+        if dim == Dimension.KEY_POPULATION:
+            cfg_order = self._primary_disagg_value_order(list(label_by_indicator.keys()))
+            if cfg_order:
+                idx = {v: i for i, v in enumerate(cfg_order)}
+                return sorted(keys, key=lambda k: (idx.get(k, len(idx)), str(k)))
+        return keys
+
+    def _primary_disagg_value_order(self, indicator_ids):
+        """The configured value order of the primary (non sex/age) disaggregation
+        across the mapped indicators — e.g. the provider-type order on a training
+        indicator — so a category split renders in the maintainer-defined order."""
+        order: list = []
+        seen: set = set()
+        for ind in Indicator.objects.filter(id__in=indicator_ids or [0]):
+            cfg = ind.aggregate_disaggregation_config or {}
+            for d in (cfg.get('dimensions') or []):
+                key = str(d.get('key') or '').lower()
+                label = str(d.get('label') or '').lower()
+                if key == 'sex' or label == 'sex' or 'age' in key or 'age' in label:
+                    continue
+                for v in (d.get('values') or []):
+                    if v not in seen:
+                        seen.add(v)
+                        order.append(v)
+                break  # first non-sex/age dimension is the primary category
+        return order
 
     def _dim_group(self, dim):
         """Return (aggregate_field, key_remap) for a grouping dimension. Coordinator
@@ -566,8 +632,9 @@ class FigureGenerator:
 
 
 def generate_figure(figure, *, project, period_start, period_end, org_ids=None,
-                    include_unapproved=False, filters=None) -> dict:
+                    include_unapproved=False, filters=None, include_non_reporting=False) -> dict:
     return FigureGenerator(
         figure, project=project, period_start=period_start, period_end=period_end,
         org_ids=org_ids, include_unapproved=include_unapproved, filters=filters,
+        include_non_reporting=include_non_reporting,
     ).build()

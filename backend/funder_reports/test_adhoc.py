@@ -8,7 +8,7 @@ from django.test import SimpleTestCase
 from rest_framework.exceptions import ValidationError
 
 from funder_reports.models import Dimension, ChartType, TargetMode, CalculationMode, MappingRole
-from funder_reports.views import _parse_id_list, _validate_choice, _AdHocFigure
+from funder_reports.views import _parse_id_list, _parse_label_map, _validate_choice, _AdHocFigure
 
 
 class _Ind:
@@ -46,3 +46,41 @@ class AdHocHelperTests(SimpleTestCase):
         self.assertEqual(fig.secondary_grouping_dimension, Dimension.NONE)
         self.assertIsNone(fig.id)
         self.assertEqual(fig.figure_number, "")
+
+    def test_adhoc_figure_carries_secondary_dimension(self):
+        fig = _AdHocFigure(
+            indicators=[_Ind(10)],
+            grouping_dimension=Dimension.ORGANIZATION,
+            secondary_grouping_dimension=Dimension.SEX,
+            chart_type=ChartType.GROUPED_BAR,
+            target_mode=TargetMode.NONE,
+            calculation_mode=CalculationMode.NONE,
+            title="msg-type by cso",
+        )
+        self.assertEqual(fig.grouping_dimension, Dimension.ORGANIZATION)
+        self.assertEqual(fig.secondary_grouping_dimension, Dimension.SEX)
+
+    def test_parse_label_map_coerces_and_skips_junk(self):
+        self.assertEqual(
+            _parse_label_map({"10": "GBV messages", "20": "PrEP messages"}),
+            {10: "GBV messages", 20: "PrEP messages"},
+        )
+        # non-integer keys and blank labels are dropped; a bad map is ignored
+        self.assertEqual(_parse_label_map({"x": "y", "30": "  ", "40": "ok"}), {40: "ok"})
+        self.assertEqual(_parse_label_map(None), {})
+        self.assertEqual(_parse_label_map("not-a-dict"), {})
+
+    def test_adhoc_mappings_carry_label_overrides(self):
+        # A supplied {id: label} feeds each mapping's label_override, which the
+        # engine uses to label indicator-grouped bars/series — numbers untouched.
+        fig = _AdHocFigure(
+            indicators=[_Ind(10), _Ind(20)],
+            grouping_dimension=Dimension.INDICATOR,
+            chart_type=ChartType.GROUPED_BAR,
+            target_mode=TargetMode.NONE,
+            calculation_mode=CalculationMode.NONE,
+            title="cmp",
+            indicator_labels={10: "GBV messages"},
+        )
+        overrides = {m.indicator_id: m.label_override for m in fig.mappings.all()}
+        self.assertEqual(overrides, {10: "GBV messages", 20: ""})
