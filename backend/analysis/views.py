@@ -23,6 +23,7 @@ from io import BytesIO
 from .models import Report, SavedQuery, ScheduledReport, CoordinatorTarget
 from indicators.models import Indicator
 from indicators.canonical import canonical_id_map
+from aggregates.canonical_rollup import duplicate_loser_aggregate_ids
 from projects.models import Project
 from projects.hierarchy import resolve_organization_scope_with_project_hierarchy
 from projects.assignment_rules import (
@@ -811,7 +812,14 @@ def indicator_trends_bulk(request):
         for indicator_id in indicator_ids
     }
 
-    for agg in aggregates.filter(period_start__gte=earliest):
+    in_range = aggregates.filter(period_start__gte=earliest)
+    # Collapse duplicate submissions (old + main indicator for one org/period)
+    # before attributing a variant's data to its canonical, so a figure entered
+    # under both the deprecated twin and the main is not counted twice.
+    loser_ids = duplicate_loser_aggregate_ids(in_range)
+    for agg in in_range:
+        if agg.id in loser_ids:
+            continue
         month_start = agg.period_start.replace(day=1)
         # Attribute a deprecated variant's data to its canonical (requested) id.
         target_id = variant_to_canonical.get(agg.indicator_id, agg.indicator_id)
@@ -1878,9 +1886,14 @@ class ReportViewSet(viewsets.ModelViewSet):
 
         cached_rows = []
         canon_id_for, canon_meta_for = _canonical_indicator_resolver()
+        # Collapse duplicate submissions (old + main indicator for one
+        # org/project/period) so a canonical metric is not counted twice.
+        loser_ids = duplicate_loser_aggregate_ids(aggregates)
         if report.report_type == 'indicator':
             totals = {}
             for agg in aggregates.select_related('indicator'):
+                if agg.id in loser_ids:
+                    continue
                 # AN-1: roll duplicate indicators up to their canonical row so a
                 # single metric is not split across AUTO_/NAHPA/SC duplicates.
                 canon_id = canon_id_for(agg.indicator_id)
@@ -1901,6 +1914,8 @@ class ReportViewSet(viewsets.ModelViewSet):
         elif report.report_type == 'project':
             totals = {}
             for agg in aggregates.select_related('project'):
+                if agg.id in loser_ids:
+                    continue
                 row = totals.setdefault(
                     agg.project_id,
                     {
@@ -1916,6 +1931,8 @@ class ReportViewSet(viewsets.ModelViewSet):
         else:
             # Default "custom" report is a raw aggregate export based on parameters.
             for agg in aggregates.select_related('indicator', 'project', 'organization'):
+                if agg.id in loser_ids:
+                    continue
                 canon_id = canon_id_for(agg.indicator_id)
                 meta = canon_meta_for(canon_id)
                 cached_rows.append({

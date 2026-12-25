@@ -93,12 +93,34 @@ def choose_canonical(members):
 def canonical_id_map() -> dict[int, int]:
     """Map every indicator id -> the id analytics should group it under.
 
-    Uses the persisted ``canonical_indicator`` links. Indicators with no link
-    map to themselves. Cheap single query; safe to call per request.
+    Uses the persisted ``canonical_indicator`` links, following ``A -> B -> C``
+    chains to the FINAL canonical and guarding against loops (an ``A -> B -> A``
+    cycle resolves to its break point rather than spinning). Indicators with no
+    link map to themselves. Cheap single query; safe to call per request.
     """
-    mapping = {}
-    for ind_id, canon_id in Indicator.objects.values_list("id", "canonical_indicator_id"):
-        mapping[ind_id] = canon_id or ind_id
+    links = {
+        ind_id: canon_id
+        for ind_id, canon_id in Indicator.objects.values_list("id", "canonical_indicator_id")
+    }
+    mapping: dict[int, int] = {}
+    for ind_id in links:
+        path = []
+        guard = set()
+        current = ind_id
+        while True:
+            if current in mapping:          # reuse an already-resolved tail
+                current = mapping[current]
+                break
+            if current in guard:            # loop detected -> stop here
+                break
+            guard.add(current)
+            path.append(current)
+            parent = links.get(current)
+            if parent is None or parent == current:
+                break
+            current = parent
+        for node in path:
+            mapping[node] = current
     return mapping
 
 

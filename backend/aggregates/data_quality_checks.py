@@ -248,6 +248,28 @@ def run_overlap_checks(*, mode="live", run_label="", actor=None) -> int:
     return raised
 
 
+def run_merge_conflict_checks(*, mode="live", run_label="", actor=None) -> int:
+    """Flag conflicting duplicate submissions: the deprecated + main indicator
+    variants reported with DIFFERENT values for the same (canonical, org,
+    project, period). Rollups keep the main/most-recent one and count it once;
+    this surfaces the disagreement for review.
+
+    Idempotent — each conflict flag is anchored to a stable aggregate, so
+    re-runs refresh the single open flag instead of creating new ones. Read-only
+    with respect to Aggregate data; only Flag rows are written.
+    """
+    from .canonical_rollup import cluster_indicator_ids, deduplicate_aggregates
+
+    cluster = cluster_indicator_ids()
+    if not cluster:
+        return 0
+    qs = _base_aggregates(mode).filter(status="approved", indicator_id__in=cluster)
+    result = deduplicate_aggregates(
+        qs, emit_flags=True, run_label=run_label, actor=actor
+    )
+    return len(result.conflicts)
+
+
 # ── Phase 2: scoring ──────────────────────────────────────────────────────────
 def _open_flag_counts(mode):
     """{organization_id: {category: count}} of OPEN data-quality flags."""
@@ -407,6 +429,7 @@ def run_all(*, mode="live", frequency="daily", actor=None, include_duplicate=Fal
         "anomaly": run_anomaly_checks(mode=mode, run_label=run_label, actor=actor),
         "fact_integrity": run_fact_integrity_checks(mode=mode, run_label=run_label, actor=actor),
         "overlap": run_overlap_checks(mode=mode, run_label=run_label, actor=actor),
+        "merge_conflict": run_merge_conflict_checks(mode=mode, run_label=run_label, actor=actor),
     }
     # Portfolio-wide duplicate-signature detection is noisy at scale (identical
     # small breakdowns recur legitimately across orgs); the per-submission

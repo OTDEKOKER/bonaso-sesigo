@@ -39,6 +39,11 @@ from __future__ import annotations
 from collections import defaultdict
 from datetime import date
 
+from aggregates.canonical_rollup import (
+    build_canonical_link_map,
+    deduplicate_aggregates,
+    resolve_final_canonical,
+)
 from aggregates.models import Aggregate
 from organizations.models import Organization
 from projects.hierarchy import resolve_organization_scope_with_project_hierarchy
@@ -126,6 +131,9 @@ def compute_target_actuals(targets) -> dict[int, dict]:
             ) or {int(coordinator_id)}
         return scope_cache[key]
 
+    link_map = build_canonical_link_map()
+    canon_cache: dict[int, int] = {}
+
     meta = []
     all_org_ids: set[int] = set()
     all_project_ids: set[int] = set()
@@ -134,7 +142,10 @@ def compute_target_actuals(targets) -> dict[int, dict]:
     for target in targets:
         scope = scope_for(target.coordinator_id, target.project_id)
         start, end = fiscal_quarter_range(target.year, target.quarter)
-        canonical_indicator = target.indicator.canonical_id if target.indicator_id else None
+        canonical_indicator = (
+            resolve_final_canonical(target.indicator_id, link_map, canon_cache)
+            if target.indicator_id else None
+        )
         meta.append((target, scope, start, end, canonical_indicator))
         all_org_ids |= scope
         all_project_ids.add(target.project_id)
@@ -149,7 +160,7 @@ def compute_target_actuals(targets) -> dict[int, dict]:
     agg_by_pc: dict[tuple[int, int | None], list] = defaultdict(list)
     agg_by_proj: dict[int, list] = defaultdict(list)
     if all_org_ids and all_project_ids:
-        for aggregate in (
+        aggregates = list(
             Aggregate.objects.filter(
                 status='approved',
                 project_id__in=all_project_ids,
@@ -157,8 +168,19 @@ def compute_target_actuals(targets) -> dict[int, dict]:
                 period_start__lte=max_end,
                 period_end__gte=min_start,
             ).select_related('indicator')
-        ):
-            canonical = aggregate.indicator.canonical_id if aggregate.indicator_id else None
+        )
+        # Collapse duplicate submissions (old + main indicator for the same
+        # org/period) so each (canonical, org, project, period) counts once.
+        loser_ids = deduplicate_aggregates(
+            aggregates, link_map=link_map, canon_cache=canon_cache
+        ).loser_ids
+        for aggregate in aggregates:
+            if aggregate.id in loser_ids:
+                continue
+            canonical = (
+                resolve_final_canonical(aggregate.indicator_id, link_map, canon_cache)
+                if aggregate.indicator_id else None
+            )
             total = aggregate_total(aggregate.value)
             agg_by_pc[(aggregate.project_id, canonical)].append(
                 (aggregate.organization_id, aggregate.period_start, aggregate.period_end, total)
@@ -182,7 +204,10 @@ def compute_target_actuals(targets) -> dict[int, dict]:
         .filter(project_id__in=all_project_ids)
         .select_related('indicator', 'target_source_indicator')
     ):
-        canon = pi.indicator.canonical_id if pi.indicator_id else None
+        canon = (
+            resolve_final_canonical(pi.indicator_id, link_map, canon_cache)
+            if pi.indicator_id else None
+        )
         pi_by_project_canon[(pi.project_id, canon)] = pi
         pi_ids.append(pi.id)
 
@@ -201,7 +226,10 @@ def compute_target_actuals(targets) -> dict[int, dict]:
         src = getattr(obj, 'target_source_indicator', None)
         return {
             'type': obj.target_source_type,
-            'source_canon': src.canonical_id if src is not None else None,
+            'source_canon': (
+                resolve_final_canonical(src.id, link_map, canon_cache)
+                if src is not None else None
+            ),
             'source_id': getattr(obj, 'target_source_indicator_id', None),
             'source_name': src.name if src is not None else None,
             'pct': float(obj.target_source_percentage) if obj.target_source_percentage is not None else None,
@@ -387,7 +415,10 @@ def compute_actuals_for_specs(specs) -> dict[tuple, float]:
             ) or {int(coordinator_id)}
         return scope_cache[key]
 
-    meta = []  # (out_key, project_id, scope, canonical_id, start, end)
+    link_map = build_canonical_link_map()
+    canon_cache: dict[int, int] = {}
+
+    meta = []  # (out_key, project_id, scope, lookup_canon, start, end)
     all_org_ids: set[int] = set()
     all_project_ids: set[int] = set()
     min_start: date | None = None
@@ -403,17 +434,22 @@ def compute_actuals_for_specs(specs) -> dict[tuple, float]:
         seen_keys.add(out_key)
         scope = scope_for(coordinator_id, project_id)
         start, end = fiscal_quarter_range(year, quarter)
-        meta.append((out_key, int(project_id), scope, int(canonical_id), start, end))
+        # Resolve the spec's indicator to its final canonical for the bucket
+        # lookup (chain-safe); the OUTPUT key stays the caller-provided spec so
+        # the caller's lookups still match.
+        lookup_canon = resolve_final_canonical(int(canonical_id), link_map, canon_cache)
+        meta.append((out_key, int(project_id), scope, lookup_canon, start, end))
         all_org_ids |= scope
         all_project_ids.add(int(project_id))
         min_start = start if min_start is None or start < min_start else min_start
         max_end = end if max_end is None or end > max_end else max_end
 
     # One aggregate query for the whole batch, indexed by (project, canonical) so
-    # each spec only scans its own rows.
+    # each spec only scans its own rows. Duplicate submissions (old + main
+    # indicator for one org/period) are collapsed so each counts once.
     by_pc: dict[tuple[int, int], list[tuple]] = {}
     if all_org_ids and all_project_ids:
-        for aggregate in (
+        aggregates = list(
             Aggregate.objects.filter(
                 status='approved',
                 project_id__in=all_project_ids,
@@ -421,8 +457,14 @@ def compute_actuals_for_specs(specs) -> dict[tuple, float]:
                 period_start__lte=max_end,
                 period_end__gte=min_start,
             ).select_related('indicator')
-        ):
-            canon = aggregate.indicator.canonical_id if aggregate.indicator_id else None
+        )
+        loser_ids = deduplicate_aggregates(
+            aggregates, link_map=link_map, canon_cache=canon_cache
+        ).loser_ids
+        for aggregate in aggregates:
+            if aggregate.id in loser_ids or not aggregate.indicator_id:
+                continue
+            canon = resolve_final_canonical(aggregate.indicator_id, link_map, canon_cache)
             if canon is None:
                 continue
             by_pc.setdefault((aggregate.project_id, canon), []).append((

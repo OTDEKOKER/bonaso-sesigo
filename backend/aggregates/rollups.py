@@ -18,6 +18,7 @@ from django.db.models import Sum
 
 from analysis.services.age_bands import single_age_group_label
 from indicators.models import Indicator
+from .canonical_rollup import exclude_duplicate_facts
 from .models import AggregateFact
 
 # group_by token -> fact column
@@ -33,6 +34,9 @@ _GROUP_FIELDS = {
 
 def rollup_facts(fact_queryset, *, group_by: list[str], fold_ages: bool = True) -> list[dict]:
     """Return ``[{<dims>, value}]`` grouped + summed over the fact queryset."""
+    # Collapse duplicate submissions (old + main indicator for the same
+    # org/project/period) so each canonical metric is counted once.
+    fact_queryset = exclude_duplicate_facts(fact_queryset)
     fields = [_GROUP_FIELDS[g] for g in group_by if g in _GROUP_FIELDS]
     if not fields:
         fields = ["canonical_indicator_id"]
